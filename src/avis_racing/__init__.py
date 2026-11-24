@@ -1,0 +1,43 @@
+"""AVIS Engine Autonomous Racing Package."""
+
+from .config import RacingConfig
+from .lane_detector import FastLaneDetector, LaneDetectionResult
+from .obstacle_fusion import ObstacleFusionEngine, FusionResult, ConfirmedObstacle
+from .behavior_planner import BehaviorPlanner, BehaviorState, BehaviorCommand
+from .racing_controller import RacingController, ControlOutput
+from .avis_adapter import (
+    AvisEngineAdapter,
+    MockAvisCar,
+    SensorFrame,
+    is_port_listening,
+    locate_avis_binary,
+)
+from .visualizer import RacingHUD
+from .webots_ros2_adapter import WebotsRos2Adapter
+
+try:
+    from .twinlitenet_detector import TwinLiteNetLaneDetector
+except ImportError:
+    TwinLiteNetLaneDetector = None  # type: ignore[assignment]
+
+__all__ = [
+    "RacingConfig",
+    "FastLaneDetector",
+    "TwinLiteNetLaneDetector",
+    "LaneDetectionResult",
+    "ObstacleFusionEngine",
+    "FusionResult",
+    "ConfirmedObstacle",
+    "BehaviorPlanner",
+    "BehaviorState",
+    "BehaviorCommand",
+    "RacingController",
+    "ControlOutput",
+    "AvisEngineAdapter",
+    "WebotsRos2Adapter",
+    "MockAvisCar",
+    "SensorFrame",
+    "is_port_listening",
+    "locate_avis_binary",
+    "RacingHUD",
+]

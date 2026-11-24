@@ -1,0 +1,1127 @@
+import base64
+from collections import deque
+import math
+import os
+import socket
+import sys
+import threading
+import unittest
+import cv2
+import numpy as np
+
+CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(CURRENT_DIR)
+SRC_DIR = os.path.join(PROJECT_ROOT, "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+from avis_racing import (
+    AvisEngineAdapter,
+    BehaviorCommand,
+    BehaviorPlanner,
+    BehaviorState,
+    ControlOutput,
+    FastLaneDetector,
+    MockAvisCar,
+    ObstacleFusionEngine,
+    RacingConfig,
+    RacingController,
+    RacingHUD,
+    TwinLiteNetLaneDetector,
+    WebotsRos2Adapter,
+    is_port_listening,
+)
+from avis_racing.avis_adapter import MockObstacle
+from avis_racing.lane_detector import LaneDetectionResult
+from avis_racing.obstacle_fusion import FusionResult
+
+
+def _make_straight_lane(center_y_m: float = 0.0) -> LaneDetectionResult:
+    return LaneDetectionResult(
+        confidence=1.0,
+        lat_err_m=center_y_m,
+        lookahead_lat_err_m=center_y_m,
+        heading_err_rad=0.0,
+        curvature=0.0,
+        left_poly_px=None,
+        right_poly_px=None,
+        center_poly_px=None,
+        bev_mask=None,
+        processing_ms=2.0,
+        mode="DUAL_TRACK",
+        center_poly_m=np.array([0.0, 0.0, center_y_m]),
+        lane_width_m=3.5,
+    )
+
+
+class TestAvisRacingPipeline(unittest.TestCase):
+    def test_fast_lane_detector_speed_and_accuracy(self):
+        cfg = RacingConfig(use_yolo=False)
+        car = MockAvisCar(cfg, inject_road_shadows=True)
+        detector = FastLaneDetector(cfg)
+
+        frame = car.read_sensors()
+        # Warm up once
+        res = detector.process_frame(frame.image_bgr)
+        res = detector.process_frame(frame.image_bgr)
+
+        self.assertGreater(res.confidence, 0.5)
+        self.assertNotEqual(res.mode, "LOST")
+        self.assertLess(abs(res.lat_err_m), 0.35)
+        self.assertLess(res.processing_ms, 40.0)
+
+    def test_obstacle_fusion_rejects_noise_ground_and_offroad(self):
+        cfg = RacingConfig(use_yolo=False, confirm_frames=3)
+        fusion = ObstacleFusionEngine(cfg)
+        lane = _make_straight_lane()
+
+        # 1. Single-point & 2-point noise + ground-plane points (z=0.05) + guardrails (y=±7.5)
+        noisy_pts = np.array(
+            [
+                [12.0, 0.1, 0.6],  # 1-point spike in ego lane
+                [18.0, -0.2, 0.6],
+                [18.2, -0.25, 0.6],  # 2-point spike (< min_lidar_cluster_points=4)
+                [10.0, 0.0, 0.05],
+                [10.1, 0.1, 0.05],
+                [10.2, -0.1, 0.05],
+                [10.3, 0.2, 0.05],  # ground plane z < 0.12
+                [15.0, 7.5, 0.8],
+                [15.3, 7.5, 0.8],
+                [15.6, 7.5, 0.8],
+                [15.9, 7.5, 0.8],  # off-road guardrail
+            ],
+            dtype=np.float32,
+        )
+        for _ in range(5):
+            res = fusion.update(noisy_pts, lane, current_speed_kmh=65.0)
+            self.assertEqual(len(res.confirmed_obstacles), 0)
+            self.assertIsNone(res.ego_obstacle)
+            self.assertTrue(res.left_lane_clear)
+            self.assertTrue(res.right_lane_clear)
+
+        self.assertGreater(res.rejected_noise_clusters, 0)
+        self.assertGreater(res.rejected_offroad_clusters, 0)
+
+    def test_obstacle_fusion_temporal_persistence_and_adjacent_lanes(self):
+        cfg = RacingConfig(use_yolo=False, confirm_frames=3)
+        fusion = ObstacleFusionEngine(cfg)
+        lane = _make_straight_lane()
+
+        # Real obstacle in ego lane at x=16m + another car in left lane at x=14m, y=3.5m
+        pts = np.array(
+            [
+                [16.0, -0.4, 0.7],
+                [16.0, -0.1, 0.7],
+                [16.0, 0.2, 0.7],
+                [16.0, 0.5, 0.7],
+                [14.0, 3.1, 0.8],
+                [14.0, 3.4, 0.8],
+                [14.0, 3.7, 0.8],
+                [14.0, 4.0, 0.8],
+            ],
+            dtype=np.float32,
+        )
+        # Frames 1 & 2: must NOT be confirmed yet (temporal anti-FP gate)
+        r1 = fusion.update(pts, lane, 60.0)
+        r2 = fusion.update(pts, lane, 60.0)
+        self.assertEqual(len(r1.confirmed_obstacles), 0)
+        self.assertEqual(len(r2.confirmed_obstacles), 0)
+
+        # Frame 3: confirmed!
+        r3 = fusion.update(pts, lane, 60.0)
+        self.assertIsNotNone(r3.ego_obstacle)
+        self.assertAlmostEqual(r3.ego_obstacle.x_fwd_m, 16.0, delta=0.2)
+        self.assertFalse(r3.left_lane_clear)
+        self.assertTrue(r3.right_lane_clear)
+
+    def test_behavior_planner_overtake_and_emergency_stop(self):
+        cfg = RacingConfig(use_yolo=False, confirm_frames=2, clear_frames=3)
+        planner = BehaviorPlanner(cfg)
+        fusion = ObstacleFusionEngine(cfg)
+        lane = _make_straight_lane()
+
+        # Obstacle at 19m in ego lane, left lane clear
+        pts = np.array(
+            [[19.0, y, 0.7] for y in np.linspace(-0.5, 0.5, 6)], dtype=np.float32
+        )
+        fusion.update(pts, lane, 60.0)
+        f2 = fusion.update(pts, lane, 60.0)
+        cmd = planner.update(f2, 60.0, dt=0.05)
+        self.assertEqual(cmd.state, BehaviorState.LANE_CHANGE_LEFT)
+        self.assertFalse(cmd.emergency_brake)
+
+        # Reset and test blocked road -> EMERGENCY_STOP at <= 7m
+        planner.reset()
+        fusion.reset()
+        blocked_pts = np.vstack(
+            [
+                np.array([[6.0, y, 0.7] for y in np.linspace(-0.5, 0.5, 6)], dtype=np.float32),
+                np.array([[6.0, y, 0.7] for y in np.linspace(3.0, 4.0, 6)], dtype=np.float32),
+                np.array([[6.0, y, 0.7] for y in np.linspace(-4.0, -3.0, 6)], dtype=np.float32),
+            ]
+        )
+        fusion.update(blocked_pts, lane, 50.0)
+        f_stop = fusion.update(blocked_pts, lane, 50.0)
+        cmd_stop = planner.update(f_stop, 50.0, dt=0.05)
+        self.assertEqual(cmd_stop.state, BehaviorState.EMERGENCY_STOP)
+        self.assertTrue(cmd_stop.emergency_brake)
+        self.assertEqual(cmd_stop.speed_limit_kmh, 0.0)
+
+        # Must stay stopped until 3 consecutive clear frames
+        empty = np.empty((0, 3), dtype=np.float32)
+        for _ in range(2):
+            f_clr = fusion.update(empty, lane, 0.0)
+            c_hold = planner.update(f_clr, 0.0, dt=0.05)
+            self.assertEqual(c_hold.state, BehaviorState.EMERGENCY_STOP)
+        f_clr3 = fusion.update(empty, lane, 0.0)
+        c_go = planner.update(f_clr3, 0.0, dt=0.05)
+        self.assertEqual(c_go.state, BehaviorState.LANE_KEEP)
+        self.assertFalse(c_go.emergency_brake)
+
+    def test_closed_loop_no_false_positives_on_noisy_empty_track(self):
+        cfg = RacingConfig(use_yolo=False)
+        car = MockAvisCar(cfg, obstacles=[], inject_lidar_noise=True, inject_road_shadows=True)
+        detector = FastLaneDetector(cfg)
+        fusion = ObstacleFusionEngine(cfg)
+        planner = BehaviorPlanner(cfg)
+        controller = RacingController(cfg)
+
+        for _ in range(80):
+            frame = car.read_sensors()
+            lane = detector.process_frame(frame.image_bgr)
+            f_res = fusion.update(frame.lidar, lane, frame.speed_kmh)
+            beh = planner.update(f_res, frame.speed_kmh, dt=1.0 / cfg.control_hz)
+            ctrl = controller.compute(lane, beh, frame.speed_kmh, dt=1.0 / cfg.control_hz)
+            car.apply_control(ctrl)
+
+            self.assertNotEqual(beh.state, BehaviorState.EMERGENCY_STOP)
+            self.assertEqual(len(f_res.confirmed_obstacles), 0)
+
+        self.assertGreater(car.speed_kmh, 55.0)
+
+    def test_closed_loop_blocked_road_stops_safely_before_obstacle(self):
+        cfg = RacingConfig(use_yolo=False)
+        obstacles = [
+            MockObstacle(x_world=40.0, y_world=0.0, width_m=1.8),
+            MockObstacle(x_world=40.0, y_world=3.5, width_m=1.8),
+            MockObstacle(x_world=40.0, y_world=-3.5, width_m=1.8),
+        ]
+        car = MockAvisCar(cfg, obstacles=obstacles, inject_lidar_noise=True)
+        detector = FastLaneDetector(cfg)
+        fusion = ObstacleFusionEngine(cfg)
+        planner = BehaviorPlanner(cfg)
+        controller = RacingController(cfg)
+
+        for _ in range(150):
+            frame = car.read_sensors()
+            lane = detector.process_frame(frame.image_bgr)
+            f_res = fusion.update(frame.lidar, lane, frame.speed_kmh)
+            beh = planner.update(f_res, frame.speed_kmh, dt=1.0 / cfg.control_hz)
+            ctrl = controller.compute(lane, beh, frame.speed_kmh, dt=1.0 / cfg.control_hz)
+            car.apply_control(ctrl)
+
+        # Car must come to a complete stop before hitting x=40.0m
+        self.assertLess(car.speed_kmh, 1.0)
+        self.assertLess(car.x_world, 37.0)
+        self.assertEqual(planner.state, BehaviorState.EMERGENCY_STOP)
+
+    def test_closed_loop_dynamic_lane_change_around_obstacle(self):
+        cfg = RacingConfig(use_yolo=False)
+        obstacles = [MockObstacle(x_world=38.0, y_world=0.0, width_m=1.8)]
+        car = MockAvisCar(cfg, obstacles=obstacles, inject_lidar_noise=True)
+        detector = FastLaneDetector(cfg)
+        fusion = ObstacleFusionEngine(cfg)
+        planner = BehaviorPlanner(cfg)
+        controller = RacingController(cfg)
+
+        saw_lane_change = False
+        for _ in range(140):
+            frame = car.read_sensors()
+            lane = detector.process_frame(frame.image_bgr)
+            f_res = fusion.update(frame.lidar, lane, frame.speed_kmh)
+            beh = planner.update(
+                f_res,
+                frame.speed_kmh,
+                dt=1.0 / cfg.control_hz,
+                lane_lat_err_m=lane.lat_err_m if lane.confidence > 0.0 else None,
+            )
+            if beh.lane_change_completed:
+                detector.reset()
+            if beh.state in (BehaviorState.LANE_CHANGE_LEFT, BehaviorState.LANE_CHANGE_RIGHT):
+                saw_lane_change = True
+            ctrl = controller.compute(lane, beh, frame.speed_kmh, dt=1.0 / cfg.control_hz)
+            car.apply_control(ctrl)
+
+        self.assertTrue(saw_lane_change)
+        # Car should have passed x=38m safely in an adjacent lane (1.8m < |y| < 5.0m)
+        self.assertGreater(car.x_world, 42.0)
+        self.assertGreater(abs(car.y_world), 1.8)
+        self.assertLess(abs(car.y_world), 5.0)
+
+    def test_real_avis_frame_lane_detection_and_hood_exclusion(self):
+        real_frame_path = "/media/amir/New Volume/Project/Self Driving Car/SelfDrivingCar_Sim/real_sim_frame.jpg"
+        if not os.path.isfile(real_frame_path):
+            self.skipTest("real_sim_frame.jpg not available on disk")
+
+        frame = cv2.imread(real_frame_path)
+        self.assertIsNotNone(frame)
+
+        cfg = RacingConfig(use_yolo=False, mask_ego_hood=True)
+        detector = FastLaneDetector(cfg)
+        res = detector.process_frame(frame)
+        self.assertEqual(res.mode, "DUAL_TRACK")
+        self.assertGreaterEqual(res.confidence, 0.9)
+        self.assertLess(res.processing_ms, 40.0)
+        self.assertLess(res.curvature, -0.004)
+
+        mask = detector._extract_lane_mask(frame)
+        self.assertEqual(int(mask[415:510, 175:335].sum()), 0)
+
+    def test_native_avis_tcp_protocol_roundtrip_and_steering_sign(self):
+        dummy_img = np.zeros((120, 160, 3), dtype=np.uint8)
+        ok, enc = cv2.imencode(".jpg", dummy_img)
+        self.assertTrue(ok)
+        img_b64 = base64.b64encode(enc.tobytes()).decode("ascii")
+
+        received_packets = []
+        speed_replies = [42, 42, 0]
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(1)
+
+        def _server_worker():
+            conn, _ = srv.accept()
+            with conn:
+                conn.settimeout(2.0)
+                idx = 0
+                while True:
+                    try:
+                        data = conn.recv(4096)
+                    except socket.timeout:
+                        break
+                    if not data:
+                        break
+                    text = data.decode("utf-8", errors="ignore")
+                    for line in text.splitlines():
+                        if line.startswith("Speed:"):
+                            received_packets.append(line)
+                            if "ImageStatus:1" in line:
+                                spd = speed_replies[min(idx, len(speed_replies) - 1)]
+                                idx += 1
+                                payload = (
+                                    f"<image>{img_b64}</image>"
+                                    f"<sensors>1500,650,1500</sensors>"
+                                    f"<speed>{spd}</speed><EOF>"
+                                )
+                                conn.sendall(payload.encode("utf-8"))
+                    if "stop" in text:
+                        break
+
+        t = threading.Thread(target=_server_worker, daemon=True)
+        t.start()
+
+        try:
+            self.assertTrue(is_port_listening(port))
+            cfg = RacingConfig(host="127.0.0.1", port=port, use_yolo=False)
+            adapter = AvisEngineAdapter(cfg)
+            adapter.connect(timeout_s=5.0)
+
+            # Frame 1: read sensors (speed=42, center sensor=650cm -> 6.5m)
+            f1 = adapter.read_sensors()
+            self.assertIsNotNone(f1)
+            self.assertEqual(f1.speed_kmh, 42.0)
+            self.assertEqual(f1.image_bgr.shape, (120, 160, 3))
+            self.assertGreaterEqual(len(f1.lidar), 4)
+            self.assertAlmostEqual(float(np.mean(f1.lidar[:, 0])), 6.5, delta=0.1)
+            self.assertAlmostEqual(float(np.mean(f1.lidar[:, 1])), 0.0, delta=0.1)
+
+            # Apply LEFT steering (+0.2 rad) & emergency brake while moving (speed=42 -> Speed:-100)
+            adapter.apply_control(
+                ControlOutput(
+                    steering_rad=0.2,
+                    steering_cmd=11.46,
+                    target_speed_kmh=0.0,
+                    throttle=0.0,
+                    brake=1.0,
+                )
+            )
+            f2 = adapter.read_sensors()
+            self.assertIsNotNone(f2)
+
+            # Packet 2 should contain negative Steering (LEFT) and Speed:-100
+            self.assertGreaterEqual(len(received_packets), 2)
+            pkt2 = received_packets[1]
+            self.assertIn("Speed:-100,", pkt2)
+            steer_val = int(pkt2.split("Steering:")[1].split(",")[0])
+            self.assertLess(steer_val, 0)
+
+            # Frame 3 replies speed=0; apply emergency brake while stopped -> must send Speed:0 (no reverse)
+            f3 = adapter.read_sensors()
+            self.assertIsNotNone(f3)
+            self.assertEqual(f3.speed_kmh, 0.0)
+            adapter.apply_control(
+                ControlOutput(
+                    steering_rad=0.0,
+                    steering_cmd=0.0,
+                    target_speed_kmh=0.0,
+                    throttle=0.0,
+                    brake=1.0,
+                )
+            )
+            f4 = adapter.read_sensors()
+            self.assertIsNotNone(f4)
+            adapter.stop()
+            t.join(timeout=2.0)
+            self.assertIn("Speed:0,", received_packets[3])
+            self.assertIn("Speed:0,", received_packets[-1])
+        finally:
+            srv.close()
+            t.join(timeout=2.0)
+
+    def test_hud_renders_waiting_and_live_frames(self):
+        cfg = RacingConfig(use_yolo=False)
+        hud = RacingHUD(cfg)
+
+        wait_img = hud.render_waiting_screen("127.0.0.1", 25001, 3.2)
+        self.assertEqual(wait_img.shape, (480, 640, 3))
+        self.assertGreater(int(wait_img.sum()), 0)
+
+        live_in = np.zeros((480, 640, 3), dtype=np.uint8)
+        lane = _make_straight_lane()
+        fusion = FusionResult()
+        beh = BehaviorCommand(
+            state=BehaviorState.LANE_KEEP,
+            target_lane_offset_m=0.0,
+            speed_limit_kmh=75.0,
+            emergency_brake=False,
+            reason="Clear track",
+        )
+        ctrl = ControlOutput(
+            steering_rad=0.0,
+            steering_cmd=0.0,
+            target_speed_kmh=75.0,
+            throttle=0.7,
+            brake=0.0,
+        )
+        live_out = hud.render(live_in, lane, fusion, beh, ctrl, 60.0)
+        self.assertEqual(live_out.shape, (480, 640, 3))
+        self.assertGreater(int(live_out.sum()), 0)
+
+    def test_steering_stability_under_straight_road_poly_noise(self):
+        cfg = RacingConfig(use_yolo=False)
+        ctrl = RacingController(cfg)
+        beh = BehaviorCommand(
+            state=BehaviorState.LANE_KEEP,
+            target_lane_offset_m=0.0,
+            speed_limit_kmh=75.0,
+            emergency_brake=False,
+            reason="ok",
+        )
+        rng = np.random.default_rng(0)
+        max_rad = math.radians(cfg.max_steer_deg)
+        steers = []
+        for _ in range(40):
+            a = float(rng.normal(0.0, 0.015))
+            b = float(rng.normal(0.0, 0.03))
+            c = float(rng.normal(0.0, 0.08))
+            lat_near = a * (1.5 ** 2) + b * 1.5 + c
+            lat_look = a * (cfg.lookahead_dist_m ** 2) + b * cfg.lookahead_dist_m + c
+            hdg = math.atan(2.0 * a * 1.5 + b)
+            curv = (2.0 * a) / ((1.0 + (2.0 * a * 1.5 + b) ** 2) ** 1.5)
+            lane = LaneDetectionResult(
+                confidence=1.0,
+                lat_err_m=lat_near,
+                lookahead_lat_err_m=lat_look,
+                heading_err_rad=hdg,
+                curvature=curv,
+                left_poly_px=None,
+                right_poly_px=None,
+                center_poly_px=None,
+                bev_mask=None,
+                processing_ms=5.0,
+                mode="DUAL_TRACK",
+                center_poly_m=np.array([a, b, c]),
+                lane_width_m=3.5,
+            )
+            out = ctrl.compute(lane, beh, 50.0, dt=0.05)
+            avis_s = int(np.clip((-out.steering_rad / max_rad) * 100.0, -100.0, 100.0))
+            steers.append(avis_s)
+
+        max_step_jump = max(abs(steers[i] - steers[i - 1]) for i in range(1, len(steers)))
+        self.assertLess(float(np.std(steers)), 2.5)
+        self.assertLessEqual(max(abs(s) for s in steers), 8)
+        self.assertLessEqual(max_step_jump, 3)
+
+    def test_lane_detector_coasts_on_single_dropout_and_rejects_jump(self):
+        cfg = RacingConfig(use_yolo=False, max_coast_frames=4)
+        car = MockAvisCar(cfg, inject_road_shadows=True)
+        detector = FastLaneDetector(cfg)
+
+        frame = car.read_sensors()
+        for _ in range(3):
+            res = detector.process_frame(frame.image_bgr)
+            self.assertEqual(res.mode, "DUAL_TRACK")
+
+        # 1 black dropout frame must coast, not instantly drop to LOST
+        black = np.zeros_like(frame.image_bgr)
+        coast_res = detector.process_frame(black)
+        self.assertEqual(coast_res.mode, "COASTING")
+        self.assertGreater(coast_res.confidence, 0.0)
+
+        # Exceeding max_coast_frames transitions cleanly to LOST
+        lost_res = None
+        for _ in range(5):
+            lost_res = detector.process_frame(black)
+        self.assertIsNotNone(lost_res)
+        self.assertEqual(lost_res.mode, "LOST")
+        self.assertEqual(lost_res.confidence, 0.0)
+
+    def test_offroad_gravel_returns_lost_no_phantom_lane(self):
+        cfg = RacingConfig(use_yolo=False, mask_ego_hood=True)
+        detector = FastLaneDetector(cfg)
+
+        rng = np.random.default_rng(7)
+        h, w = 512, 512
+        gravel_vals = np.clip(rng.normal(146.0, 15.0, size=(h, w)), 60, 235).astype(np.uint8)
+        frame = np.stack([gravel_vals, gravel_vals, gravel_vals], axis=-1)
+        # Sky band above horizon
+        frame[:160, :] = (180, 150, 120)
+        # Simulated ego hood at bottom-center (must NOT trigger Sobel/TopHat phantom lines)
+        hood_pts = np.array(
+            [
+                [int(0.14 * w), h],
+                [int(0.27 * w), int(0.74 * h)],
+                [int(0.73 * w), int(0.74 * h)],
+                [int(0.86 * w), h],
+            ],
+            dtype=np.int32,
+        )
+        cv2.fillPoly(frame, [hood_pts], (35, 35, 35))
+
+        res = detector.process_frame(frame)
+        self.assertEqual(res.mode, "LOST")
+        self.assertEqual(res.confidence, 0.0)
+
+    def test_closed_loop_sharp_s_curve_tracking(self):
+        cfg = RacingConfig(use_yolo=False)
+        ctrl = RacingController(cfg)
+        beh = BehaviorCommand(
+            state=BehaviorState.LANE_KEEP,
+            target_lane_offset_m=0.0,
+            speed_limit_kmh=cfg.cruise_speed_kmh,
+            emergency_brake=False,
+            reason="ok",
+        )
+
+        # Build dense S-curve centerline: 20m straight -> R=16m right 90deg -> 5m -> R=14m left 90deg -> 20m straight
+        pts_x, pts_y, pts_psi = [0.0], [0.0], [0.0]
+        ds = 0.2
+        segments = [
+            (20.0, 0.0),
+            (16.0 * math.pi * 0.5, -1.0 / 16.0),
+            (5.0, 0.0),
+            (14.0 * math.pi * 0.5, 1.0 / 14.0),
+            (20.0, 0.0),
+        ]
+        for length, kap in segments:
+            for _ in range(int(length / ds)):
+                psi_new = pts_psi[-1] + kap * ds
+                pts_x.append(pts_x[-1] + math.cos(psi_new) * ds)
+                pts_y.append(pts_y[-1] + math.sin(psi_new) * ds)
+                pts_psi.append(psi_new)
+        pts_x_arr = np.array(pts_x)
+        pts_y_arr = np.array(pts_y)
+
+        vx, vy, yaw = 0.0, 0.0, 0.0
+        speed_kmh = 36.0
+        v_mps = speed_kmh / 3.6
+        dt = 0.05
+        max_cte = 0.0
+
+        for _ in range(250):
+            d2 = (pts_x_arr - vx) ** 2 + (pts_y_arr - vy) ** 2
+            ci = int(np.argmin(d2))
+            if ci >= len(pts_x_arr) - 15:
+                break
+            dx_c = pts_x_arr[ci] - vx
+            dy_c = pts_y_arr[ci] - vy
+            cte = -math.sin(pts_psi[ci]) * dx_c + math.cos(pts_psi[ci]) * dy_c
+            max_cte = max(max_cte, abs(cte))
+
+            sl = slice(ci, min(len(pts_x_arr), ci + 95))
+            dx = pts_x_arr[sl] - vx
+            dy = pts_y_arr[sl] - vy
+            xf = dx * math.cos(-yaw) - dy * math.sin(-yaw)
+            yl = dx * math.sin(-yaw) + dy * math.cos(-yaw)
+            valid = (xf >= 0.5) & (xf <= 18.0)
+            if int(np.sum(valid)) < 10:
+                break
+
+            a, b, c = np.polyfit(xf[valid], yl[valid], 2)
+            lat_near = float(a * (1.5 ** 2) + b * 1.5 + c)
+            lat_look = float(a * (cfg.lookahead_dist_m ** 2) + b * cfg.lookahead_dist_m + c)
+            dy_dx = float(2.0 * a * 1.5 + b)
+            hdg = math.atan(dy_dx)
+            curv = float((2.0 * a) / ((1.0 + dy_dx ** 2) ** 1.5))
+
+            lane = LaneDetectionResult(
+                confidence=1.0,
+                lat_err_m=lat_near,
+                lookahead_lat_err_m=lat_look,
+                heading_err_rad=hdg,
+                curvature=curv,
+                left_poly_px=None,
+                right_poly_px=None,
+                center_poly_px=None,
+                bev_mask=None,
+                processing_ms=5.0,
+                mode="DUAL_TRACK",
+                center_poly_m=np.array([a, b, c]),
+                lane_width_m=cfg.lane_width_m,
+            )
+            out = ctrl.compute(lane, beh, speed_kmh, dt=dt)
+            vx += v_mps * math.cos(yaw) * dt
+            vy += v_mps * math.sin(yaw) * dt
+            yaw += (v_mps / cfg.wheelbase_m) * math.tan(out.steering_rad) * dt
+
+        self.assertLess(max_cte, 1.1)
+
+    def test_closed_loop_delayed_high_speed_piecewise_scurve(self):
+        # Piecewise-linear 8m chord polygonal track mimicking AVIS Engine Unity road mesh
+        raw_x, raw_y = [0.0], [0.0]
+        psi = 0.0
+        ds_mesh = 8.0
+        segments = [
+            (24.0, 0.0),
+            (16.0 * math.radians(110.0), -1.0 / 16.0),
+            (16.0, 0.0),
+            (14.0 * math.radians(130.0), 1.0 / 14.0),
+            (64.0, 0.0),
+        ]
+        for length, kap in segments:
+            n = max(1, int(round(length / ds_mesh)))
+            step_l = length / n
+            for _ in range(n):
+                psi += kap * step_l
+                raw_x.append(raw_x[-1] + math.cos(psi) * step_l)
+                raw_y.append(raw_y[-1] + math.sin(psi) * step_l)
+
+        pts_x, pts_y, pts_psi = [], [], []
+        for i in range(len(raw_x) - 1):
+            dx = raw_x[i + 1] - raw_x[i]
+            dy = raw_y[i + 1] - raw_y[i]
+            seg_l = math.hypot(dx, dy)
+            seg_psi = math.atan2(dy, dx)
+            n_sub = max(1, int(seg_l / 0.25))
+            for k in range(n_sub):
+                t = k / float(n_sub)
+                pts_x.append(raw_x[i] + t * dx)
+                pts_y.append(raw_y[i] + t * dy)
+                pts_psi.append(seg_psi)
+        pts_x_arr = np.array(pts_x)
+        pts_y_arr = np.array(pts_y)
+
+        cfg = RacingConfig(use_yolo=False)
+        beh = BehaviorCommand(
+            state=BehaviorState.LANE_KEEP,
+            target_lane_offset_m=0.0,
+            speed_limit_kmh=cfg.cruise_speed_kmh,
+            emergency_brake=False,
+            reason="ok",
+        )
+
+        dt = 1.0 / 16.7
+        delay_frames = 3  # ~180 ms TCP + render + perception latency
+        for top_speed_kmh in (30.0, 50.0, 70.0, 82.0):
+            run_cfg = RacingConfig(
+                use_yolo=False, cruise_speed_kmh=max(75.0, top_speed_kmh)
+            )
+            run_beh = BehaviorCommand(
+                state=BehaviorState.LANE_KEEP,
+                target_lane_offset_m=0.0,
+                speed_limit_kmh=run_cfg.cruise_speed_kmh,
+                emergency_brake=False,
+                reason="ok",
+            )
+            ctrl = RacingController(run_cfg)
+            vx, vy, yaw = 0.0, 0.0, 0.0
+            spd = min(30.0, top_speed_kmh)
+            steer_q = deque([0.0] * delay_frames, maxlen=delay_frames)
+            spd_q = deque([top_speed_kmh] * delay_frames, maxlen=delay_frames)
+
+            max_cte = 0.0
+            steer_reversals = 0
+            prev_sign = 0
+            min_spd = 999.0
+
+            for _ in range(480):
+                d2 = (pts_x_arr - vx) ** 2 + (pts_y_arr - vy) ** 2
+                ci = int(np.argmin(d2))
+                if ci >= len(pts_x_arr) - 25:
+                    break
+                cte = -math.sin(pts_psi[ci]) * (pts_x_arr[ci] - vx) + math.cos(pts_psi[ci]) * (
+                    pts_y_arr[ci] - vy
+                )
+                max_cte = max(max_cte, abs(cte))
+
+                sl = slice(ci, min(len(pts_x_arr), ci + 80))
+                dx = pts_x_arr[sl] - vx
+                dy = pts_y_arr[sl] - vy
+                xf = dx * math.cos(-yaw) - dy * math.sin(-yaw)
+                yl = dx * math.sin(-yaw) + dy * math.cos(-yaw)
+                valid = (xf >= 0.5) & (xf <= 18.0)
+                self.assertGreaterEqual(int(np.sum(valid)), 8)
+
+                a, b, c = np.polyfit(xf[valid], yl[valid], 2)
+                lat_near = float(a * (1.5 ** 2) + b * 1.5 + c)
+                lat_look = float(a * (run_cfg.lookahead_dist_m ** 2) + b * run_cfg.lookahead_dist_m + c)
+                dy_dx = float(2.0 * a * 1.5 + b)
+                hdg = math.atan(dy_dx)
+                curv = float((2.0 * a) / ((1.0 + dy_dx ** 2) ** 1.5))
+
+                lane = LaneDetectionResult(
+                    confidence=1.0,
+                    lat_err_m=lat_near,
+                    lookahead_lat_err_m=lat_look,
+                    heading_err_rad=hdg,
+                    curvature=curv,
+                    left_poly_px=None,
+                    right_poly_px=None,
+                    center_poly_px=None,
+                    bev_mask=None,
+                    processing_ms=5.0,
+                    mode="DUAL_TRACK",
+                    center_poly_m=np.array([a, b, c]),
+                    lane_width_m=run_cfg.lane_width_m,
+                )
+                out = ctrl.compute(lane, run_beh, spd, dt=dt)
+
+                act_steer = steer_q[0]
+                act_tspd = spd_q[0]
+                steer_q.append(out.steering_rad)
+                spd_q.append(out.target_speed_kmh)
+
+                t_cap = min(top_speed_kmh, act_tspd)
+                if spd < t_cap:
+                    spd = min(t_cap, spd + 18.0 * dt)
+                else:
+                    spd = max(t_cap, spd - 26.0 * dt)
+                min_spd = min(min_spd, spd)
+
+                v_mps = spd / 3.6
+                yaw_rate = (v_mps / run_cfg.wheelbase_m) * math.tan(act_steer)
+                a_lat = abs(v_mps * yaw_rate)
+                if a_lat > 6.8:
+                    yaw_rate *= (6.8 / a_lat) ** 0.7
+
+                vx += v_mps * math.cos(yaw) * dt
+                vy += v_mps * math.sin(yaw) * dt
+                yaw += yaw_rate * dt
+
+                sgn = 1 if out.steering_rad > 0.04 else (-1 if out.steering_rad < -0.04 else 0)
+                if sgn != 0 and prev_sign != 0 and sgn != prev_sign:
+                    steer_reversals += 1
+                if sgn != 0:
+                    prev_sign = sgn
+
+            self.assertLess(max_cte, 1.05)
+            self.assertLessEqual(steer_reversals, 3)
+            self.assertLess(min_spd, 42.0)
+
+    def test_lane_detector_hard_rejects_oncoming_left_of_yellow_lane(self):
+        cfg = RacingConfig(use_yolo=False, mask_ego_hood=False, prefer_right_of_yellow=True)
+        detector = FastLaneDetector(cfg)
+
+        bh, bw = cfg.bev_height, cfg.bev_width
+        h, w = cfg.img_height, cfg.img_width
+        bev = np.full((bh, bw, 3), (50, 50, 50), dtype=np.uint8)
+        x_left_white = int(round(0.5 * bw - 1.75 / cfg.meters_per_pixel_x))
+        x_right_yellow = int(round(0.5 * bw + 1.75 / cfg.meters_per_pixel_x))
+        cv2.line(bev, (x_left_white, 0), (x_left_white, bh - 1), (245, 245, 245), thickness=6)
+        cv2.line(bev, (x_right_yellow, 0), (x_right_yellow, bh - 1), (0, 210, 230), thickness=6)
+
+        src_norm = np.array(cfg.ipm_src_norm, dtype=np.float32)
+        cam_pts = np.column_stack([src_norm[:, 0] * w, src_norm[:, 1] * h]).astype(np.float32)
+        half_lane_frac = 0.5 * (cfg.lane_width_m / cfg.bev_meters_x)
+        bev_pts = np.array(
+            [
+                [(0.5 - half_lane_frac) * bw, 0.0],
+                [(0.5 + half_lane_frac) * bw, 0.0],
+                [(0.5 + half_lane_frac) * bw, bh - 1.0],
+                [(0.5 - half_lane_frac) * bw, bh - 1.0],
+            ],
+            dtype=np.float32,
+        )
+        m_inv = cv2.getPerspectiveTransform(bev_pts, cam_pts)
+        cam = cv2.warpPerspective(bev, m_inv, (w, h), borderValue=(80, 130, 80))
+        cam[: int((cfg.ipm_src_norm[0][1] - 0.01) * h), :] = (180, 150, 120)
+
+        # Normal lane keep must NOT lock onto oncoming left lane; must recover RIGHT using yellow as left boundary
+        res_keep = detector.process_frame(cam, allow_left_of_yellow=False)
+        self.assertEqual(res_keep.mode, "SINGLE_LEFT")
+        self.assertLess(res_keep.lat_err_m, -2.0)
+
+        # Overtake override allows left-of-yellow DUAL_TRACK
+        detector.reset()
+        res_ot = detector.process_frame(cam, allow_left_of_yellow=True)
+        self.assertEqual(res_ot.mode, "DUAL_TRACK")
+        self.assertLess(abs(res_ot.lat_err_m), 0.5)
+
+        # Dropping allow_left_of_yellow while prior EMA holds oncoming lane must immediately trigger recovery
+        res_recover = detector.process_frame(cam, allow_left_of_yellow=False)
+        self.assertEqual(res_recover.mode, "SINGLE_LEFT")
+        self.assertLess(res_recover.lat_err_m, -1.5)
+
+    def test_webots_race_config_preset_and_servo_rpm_mapping(self):
+        cfg = RacingConfig.for_webots_race(cruise_speed_kmh=22.0, use_yolo=False)
+        self.assertAlmostEqual(cfg.wheelbase_m, 2.995)
+        self.assertAlmostEqual(cfg.lane_width_m, 3.72)
+        self.assertFalse(cfg.prefer_right_of_yellow)
+        self.assertFalse(cfg.mask_ego_hood)
+        self.assertAlmostEqual(cfg.max_poly_quad_coeff, 0.0050)
+
+        # Steering sign convention (+left / -right rad -> -6..+6 Webots /servo)
+        self.assertEqual(WebotsRos2Adapter.steering_rad_to_servo(0.50, prev_servo=0), -6)
+        self.assertEqual(WebotsRos2Adapter.steering_rad_to_servo(-0.50, prev_servo=0), 6)
+        self.assertEqual(WebotsRos2Adapter.steering_rad_to_servo(0.0, prev_servo=0), 0)
+        # Hysteresis around +/-0.5 step boundary prevents chattering
+        rad_055_step = -(0.55 / 6.0) * 0.50
+        self.assertEqual(
+            WebotsRos2Adapter.steering_rad_to_servo(rad_055_step, prev_servo=0, hysteresis=0.15),
+            0,
+        )
+        rad_070_step = -(0.70 / 6.0) * 0.50
+        self.assertEqual(
+            WebotsRos2Adapter.steering_rad_to_servo(rad_070_step, prev_servo=0, hysteresis=0.15),
+            1,
+        )
+
+        # RPM mapping and image decoding
+        self.assertEqual(WebotsRos2Adapter.speed_kmh_to_rpm(50.0), 500)
+        self.assertEqual(WebotsRos2Adapter.speed_kmh_to_rpm(25.0), 250)
+        self.assertEqual(WebotsRos2Adapter.speed_kmh_to_rpm(0.0), 0)
+
+        sample_bgr = np.array([[[10, 20, 30], [40, 50, 60]]], dtype=np.uint8)
+        dec_bgr = WebotsRos2Adapter.decode_ros_image(2, 1, "bgr8", sample_bgr.tobytes())
+        self.assertIsNotNone(dec_bgr)
+        np.testing.assert_array_equal(dec_bgr, sample_bgr)
+        sample_rgb = sample_bgr[:, :, ::-1].copy()
+        dec_rgb = WebotsRos2Adapter.decode_ros_image(2, 1, "rgb8", sample_rgb.tobytes())
+        self.assertIsNotNone(dec_rgb)
+        np.testing.assert_array_equal(dec_rgb, sample_bgr)
+
+        # Synthetic sharp R = 5.5m right turn with radial white lane boundaries
+        detector = FastLaneDetector(cfg)
+        bh, bw = cfg.bev_height, cfg.bev_width
+        h, w = cfg.img_height, cfg.img_width
+        bev = np.full((bh, bw, 3), (32, 32, 35), dtype=np.uint8)
+        radius = 5.5
+        for y_off in (0.5 * cfg.lane_width_m, -0.5 * cfg.lane_width_m):
+            r_line = radius + y_off
+            pts = [(int(round(0.5 * bw - y_off / cfg.meters_per_pixel_x)), bh - 1)]
+            for theta in np.linspace(0.0, 2.5, 80):
+                xf = 1.0 + r_line * math.sin(theta)
+                yl = -radius + r_line * math.cos(theta)
+                px = int(round(0.5 * bw - yl / cfg.meters_per_pixel_x))
+                py = int(round(bh - 1.0 - xf / cfg.meters_per_pixel_y))
+                if -40 <= px < bw + 40 and -40 <= py < bh + 40:
+                    pts.append((px, py))
+            for i in range(len(pts) - 1):
+                cv2.line(bev, pts[i], pts[i + 1], (245, 245, 245), thickness=8)
+
+        src_norm = np.array(cfg.ipm_src_norm, dtype=np.float32)
+        cam_pts = np.column_stack([src_norm[:, 0] * w, src_norm[:, 1] * h]).astype(np.float32)
+        half_lane_frac = 0.5 * (cfg.lane_width_m / cfg.bev_meters_x)
+        bev_pts = np.array(
+            [
+                [(0.5 - half_lane_frac) * bw, 0.0],
+                [(0.5 + half_lane_frac) * bw, 0.0],
+                [(0.5 + half_lane_frac) * bw, bh - 1.0],
+                [(0.5 - half_lane_frac) * bw, bh - 1.0],
+            ],
+            dtype=np.float32,
+        )
+        m_inv = cv2.getPerspectiveTransform(bev_pts, cam_pts)
+        cam = cv2.warpPerspective(bev, m_inv, (w, h), borderValue=(40, 40, 40))
+        cam[: int((cfg.ipm_src_norm[0][1] - 0.01) * h), :] = (180, 150, 120)
+
+        res = detector.process_frame(cam)
+        self.assertNotEqual(res.mode, "LOST")
+        self.assertGreater(res.confidence, 0.5)
+        self.assertLess(res.curvature, -0.02)
+
+    def test_poly_clip_residual_refit_and_corridor_hairpin_fallback(self):
+        cfg = RacingConfig.for_webots_race(cruise_speed_kmh=22.0, use_yolo=False)
+        detector = FastLaneDetector(cfg)
+
+        # 1. _fit_poly_safe keeps RMSE low when raw curvature exceeds max_poly_quad_coeff
+        bh, bw = cfg.bev_height, cfg.bev_width
+        ys = np.linspace(40.0, float(bh - 1), 160)
+        xs = 0.0062 * ((ys - 220.0) ** 2) + 120.0
+        poly = detector._fit_poly_safe(ys, xs, bh)
+        self.assertIsNotNone(poly)
+        self.assertAlmostEqual(abs(float(poly[0])), cfg.max_poly_quad_coeff, places=6)
+        rmse_px = float(np.sqrt(np.mean((xs - np.polyval(poly, ys)) ** 2)))
+        self.assertLess(rmse_px, 15.0)
+
+        # 2. Synthetic tight 180-deg right hairpin activates CORRIDOR mode with right curvature
+        h, w = cfg.img_height, cfg.img_width
+        bev = np.full((bh, bw, 3), (32, 31, 35), dtype=np.uint8)
+        xc_m, yc_m = 4.8, -4.5
+        r_out = 7.4
+        outer_pts = [(int(round(0.5 * bw - (yc_m + r_out) / cfg.meters_per_pixel_x)), bh + 20)]
+        for th in np.linspace(0.0, math.pi, 100):
+            xf = xc_m + r_out * math.sin(th)
+            yl = yc_m + r_out * math.cos(th)
+            px = int(round(0.5 * bw - yl / cfg.meters_per_pixel_x))
+            py = int(round(bh - 1.0 - (xf - cfg.bev_x_offset_m) / cfg.meters_per_pixel_y))
+            outer_pts.append((px, py))
+        for i in range(len(outer_pts) - 1):
+            cv2.line(bev, outer_pts[i], outer_pts[i + 1], (242, 242, 242), thickness=6)
+
+        # Inner border loop tight on the right (leaving the right turn open past x_fwd ~5.8m)
+        r_in = 1.6
+        inner_pts = [(int(round(0.5 * bw - (yc_m + r_in) / cfg.meters_per_pixel_x)), bh + 20)]
+        for th in np.linspace(0.0, math.pi, 50):
+            xf = xc_m + r_in * math.sin(th)
+            yl = yc_m + r_in * math.cos(th)
+            px = int(round(0.5 * bw - yl / cfg.meters_per_pixel_x))
+            py = int(round(bh - 1.0 - (xf - cfg.bev_x_offset_m) / cfg.meters_per_pixel_y))
+            inner_pts.append((px, py))
+        for i in range(len(inner_pts) - 1):
+            cv2.line(bev, inner_pts[i], inner_pts[i + 1], (242, 242, 242), thickness=5)
+
+        src_norm = np.array(cfg.ipm_src_norm, dtype=np.float32)
+        cam_pts = np.column_stack([src_norm[:, 0] * w, src_norm[:, 1] * h]).astype(np.float32)
+        half_lane_frac = 0.5 * (cfg.lane_width_m / cfg.bev_meters_x)
+        bev_pts = np.array(
+            [
+                [(0.5 - half_lane_frac) * bw, 0.0],
+                [(0.5 + half_lane_frac) * bw, 0.0],
+                [(0.5 + half_lane_frac) * bw, bh - 1.0],
+                [(0.5 - half_lane_frac) * bw, bh - 1.0],
+            ],
+            dtype=np.float32,
+        )
+        m_inv = cv2.getPerspectiveTransform(bev_pts, cam_pts)
+        cam_hp = cv2.warpPerspective(bev, m_inv, (w, h), borderValue=(32, 31, 35))
+        cam_hp[: int((cfg.ipm_src_norm[0][1] - 0.01) * h), :] = (180, 150, 120)
+
+        res_hp1 = detector.process_frame(cam_hp)
+        res_hp2 = detector.process_frame(cam_hp)
+        self.assertEqual(res_hp1.mode, "RIGHT_LANE")
+        self.assertGreater(res_hp1.confidence, 0.7)
+        self.assertLess(res_hp1.curvature, -0.05)
+        self.assertLess(res_hp2.curvature, -0.08)
+
+        # 3. Bright off-road gravel must still return LOST (conf=0.0) even with corridor fallback enabled
+        detector.reset()
+        gravel = np.full((h, w, 3), 165, dtype=np.uint8)
+        res_grav = detector.process_frame(gravel)
+        self.assertEqual(res_grav.mode, "LOST")
+        self.assertEqual(res_grav.confidence, 0.0)
+
+        # 4. Inside-lane approach to right hairpin must never flip hard left
+        detector.reset()
+        bev_ent = np.full((bh, bw, 3), (32, 31, 35), dtype=np.uint8)
+        xc3, yc3, r_out3, r_in3 = 6.2, -4.5, 7.4, 0.8
+        op3 = [(int(round(0.5 * bw - (yc3 + r_out3) / cfg.meters_per_pixel_x)), bh + 20)]
+        for th in np.linspace(0.0, math.pi, 100):
+            xf = xc3 + r_out3 * math.sin(th)
+            yl = yc3 + r_out3 * math.cos(th)
+            op3.append(
+                (
+                    int(round(0.5 * bw - yl / cfg.meters_per_pixel_x)),
+                    int(round(bh - 1.0 - (xf - cfg.bev_x_offset_m) / cfg.meters_per_pixel_y)),
+                )
+            )
+        for i in range(len(op3) - 1):
+            cv2.line(bev_ent, op3[i], op3[i + 1], (242, 242, 242), thickness=6)
+        ip3 = [(int(round(0.5 * bw - (-0.45) / cfg.meters_per_pixel_x)), bh + 20)]
+        for th in np.linspace(0.0, math.pi, 50):
+            xf = xc3 + r_in3 * math.sin(th)
+            yl = -1.25 + r_in3 * math.cos(th)
+            ip3.append(
+                (
+                    int(round(0.5 * bw - yl / cfg.meters_per_pixel_x)),
+                    int(round(bh - 1.0 - (xf - cfg.bev_x_offset_m) / cfg.meters_per_pixel_y)),
+                )
+            )
+        for i in range(len(ip3) - 1):
+            cv2.line(bev_ent, ip3[i], ip3[i + 1], (242, 242, 242), thickness=5)
+        cam_ent = cv2.warpPerspective(bev_ent, m_inv, (w, h), borderValue=(32, 31, 35))
+        cam_ent[: int((cfg.ipm_src_norm[0][1] - 0.01) * h), :] = (180, 150, 120)
+        res_ent = detector.process_frame(cam_ent)
+        self.assertEqual(res_ent.mode, "RIGHT_LANE")
+        self.assertLess(res_ent.curvature, 0.06)
+
+    def test_right_lane_2d_keeps_right_lane_and_renders_curved_hud(self):
+        cfg = RacingConfig.for_webots_race(cruise_speed_kmh=22.0, use_yolo=False)
+        detector = FastLaneDetector(cfg)
+        bh, bw = cfg.bev_height, cfg.bev_width
+        h, w = cfg.img_height, cfg.img_width
+        w_lane = cfg.lane_width_m
+
+        src_norm = np.array(cfg.ipm_src_norm, dtype=np.float32)
+        cam_pts = np.column_stack([src_norm[:, 0] * w, src_norm[:, 1] * h]).astype(np.float32)
+        half_lane_frac = 0.5 * (w_lane / cfg.bev_meters_x)
+        bev_pts = np.array(
+            [
+                [(0.5 - half_lane_frac) * bw, 0.0],
+                [(0.5 + half_lane_frac) * bw, 0.0],
+                [(0.5 + half_lane_frac) * bw, bh - 1.0],
+                [(0.5 - half_lane_frac) * bw, bh - 1.0],
+            ],
+            dtype=np.float32,
+        )
+        m_inv = cv2.getPerspectiveTransform(bev_pts, cam_pts)
+
+        def _render_2lane_straight(ego_lat_offset_from_right_center_m: float) -> np.ndarray:
+            bev = np.full((bh, bw, 3), (32, 32, 35), dtype=np.uint8)
+            y_r = -0.5 * w_lane - ego_lat_offset_from_right_center_m
+            y_c = +0.5 * w_lane - ego_lat_offset_from_right_center_m
+            y_l = +1.5 * w_lane - ego_lat_offset_from_right_center_m
+
+            def _y_to_px(yl: float) -> int:
+                return int(round(0.5 * bw - yl / cfg.meters_per_pixel_x))
+
+            cv2.line(bev, (_y_to_px(y_r), 0), (_y_to_px(y_r), bh - 1), (245, 245, 245), 6)
+            cv2.line(bev, (_y_to_px(y_l), 0), (_y_to_px(y_l), bh - 1), (245, 245, 245), 6)
+            # Dashed centerline: short 1.8m dashes with 1.8m gaps
+            dash_px = max(6, int(round(1.8 / cfg.meters_per_pixel_y)))
+            px_c = _y_to_px(y_c)
+            for y0 in range(0, bh, 2 * dash_px):
+                cv2.line(bev, (px_c, y0), (px_c, min(bh - 1, y0 + dash_px)), (240, 240, 240), 5)
+
+            cam = cv2.warpPerspective(bev, m_inv, (w, h), borderValue=(32, 32, 35))
+            cam[: int((cfg.ipm_src_norm[0][1] - 0.01) * h), :] = (180, 150, 120)
+            return cam
+
+        # 1. Centered in RIGHT lane: mask stays inside right lane (x_px >= centerline_px) and straight curvature stays near 0
+        cam_rl = _render_2lane_straight(0.0)
+        res = detector.process_frame(cam_rl)
+        self.assertEqual(res.mode, "RIGHT_LANE")
+        self.assertGreaterEqual(res.confidence, 0.85)
+        self.assertLess(abs(res.lat_err_m), 0.35)
+        self.assertLess(abs(res.curvature), 0.025)
+        self.assertLess(res.preview_curvature, 0.04)
+        self.assertIsNotNone(res.lane_mask_bev)
+        self.assertIsNotNone(res.lane_center_bev)
+        mask_xs = np.where(res.lane_mask_bev > 100)[1]
+        centerline_px = 0.5 * bw - (0.5 * w_lane) / cfg.meters_per_pixel_x
+        frac_in_right_lane = float(np.mean(mask_xs >= centerline_px - 3.0))
+        self.assertGreater(frac_in_right_lane, 0.90)
+
+        # Verify smooth kink-free centerline (< 15 deg per segment angle change)
+        segs = np.diff(res.lane_center_bev, axis=0)
+        angs = np.arctan2(segs[:, 1], segs[:, 0])
+        max_kink_deg = float(np.degrees(np.max(np.abs(np.arctan2(np.sin(np.diff(angs)), np.cos(np.diff(angs)))))))
+        self.assertLess(max_kink_deg, 15.0)
+
+        # Verify sky/mountain false detections above horizon are completely masked out
+        noisy_sky = cam_rl.copy()
+        noisy_sky[: int(0.38 * h), :] = 245
+        raw_m, yellow_m = detector._extract_lane_and_yellow_masks(noisy_sky)
+        horizon_y = max(0, int((cfg.ipm_src_norm[0][1] - 0.015) * h))
+        self.assertEqual(int(np.count_nonzero(raw_m[:horizon_y, :])), 0)
+        self.assertEqual(int(np.count_nonzero(yellow_m[:horizon_y, :])), 0)
+
+        # Verify dense compact off-track logos are rejected while thin lane stripes are preserved
+        logo_bev = np.zeros((bh, bw), dtype=np.uint8)
+        cv2.rectangle(logo_bev, (60, 40), (105, 85), 255, -1)  # dense 45x45 blob -> rejected
+        cv2.line(logo_bev, (220, 40), (220, 180), 255, 6)  # thin 6x140 lane stripe -> kept
+        cleaned_bev = detector._clean_bev_mask(logo_bev)
+        self.assertEqual(int(np.count_nonzero(cleaned_bev[40:86, 60:106])), 0)
+        self.assertGreater(int(np.count_nonzero(cleaned_bev[40:180, 215:226])), 400)
+
+        # 2. HUD renders green curved mask + cyan centerline without left_poly_px/right_poly_px
+        hud = RacingHUD(cfg)
+        fusion_empty = FusionResult()
+        beh = BehaviorCommand(BehaviorState.LANE_KEEP, 0.0, 22.0, False, "Right lane keep")
+        ctrl = RacingController(cfg)
+        out = ctrl.compute(res, beh, 18.0, dt=0.05)
+        vis = hud.render(cam_rl, res, fusion_empty, beh, out, 18.0, ipm_inv=detector.ipm_inverse_matrix)
+        road_diff = np.abs(vis[int(0.6 * h) :, :, 1].astype(np.int16) - cam_rl[int(0.6 * h) :, :, 1].astype(np.int16))
+        self.assertGreater(int(np.count_nonzero(road_diff > 10)), 2000)
+
+        # 3. Shifted left onto dashed centerline (+1.86m): detector reports true metric lat_err_m and pulls back RIGHT
+        detector.reset()
+        ctrl.reset()
+        cam_shifted = _render_2lane_straight(+0.5 * w_lane)
+        for _ in range(5):
+            res_shift = detector.process_frame(cam_shifted)
+            out_shift = ctrl.compute(res_shift, beh, 18.0, dt=0.05)
+        self.assertEqual(res_shift.mode, "RIGHT_LANE")
+        self.assertLess(res_shift.lat_err_m, -1.0)
+        self.assertLess(res_shift.lookahead_lat_err_m, -1.0)
+        self.assertLess(res_shift.curvature, -0.025)
+        self.assertLess(out_shift.steering_rad, -0.04)
+
+        # 4. RacingController brakes cleanly using preview_curvature even when steering curvature is 0
+        ctrl.reset()
+        straight_poly = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+        hp_preview_lane = LaneDetectionResult(
+            0.90, 0.0, 0.0, 0.0, 0.0, None, None, None, None, 1.0, "RIGHT_LANE", straight_poly, w_lane,
+            preview_curvature=0.22,
+        )
+        for _ in range(15):
+            out_hp = ctrl.compute(hp_preview_lane, beh, 22.0, dt=0.05)
+        self.assertLess(out_hp.target_speed_kmh, 13.0)
+
+        # 5. Center dashes near FOV side/bottom edges must not collapse right-lane mask into 1-lane wall scaling
+        detector.reset()
+        bev_fov_dash = np.full((bh, bw, 3), (32, 32, 35), dtype=np.uint8)
+        def _ypx(yl: float) -> int:
+            return int(round(0.5 * bw - yl / cfg.meters_per_pixel_x))
+        cv2.line(bev_fov_dash, (_ypx(-0.5 * w_lane), 0), (_ypx(-0.5 * w_lane), bh - 1), (245, 245, 245), 6)
+        cv2.line(bev_fov_dash, (_ypx(+1.5 * w_lane), 0), (_ypx(+1.5 * w_lane), bh - 1), (245, 245, 245), 6)
+        # Single bottom-left diagonal center dash touching side FOV edge (like subtle right-exit dash)
+        cv2.line(bev_fov_dash, (_ypx(+0.5 * w_lane) - 18, bh - 35), (_ypx(+0.5 * w_lane), bh - 140), (240, 240, 240), 5)
+        cam_fov_dash = cv2.warpPerspective(bev_fov_dash, m_inv, (w, h), borderValue=(32, 32, 35))
+        cam_fov_dash[: int((cfg.ipm_src_norm[0][1] - 0.01) * h), :] = (180, 150, 120)
+        res_fd = detector.process_frame(cam_fov_dash)
+        self.assertEqual(res_fd.mode, "RIGHT_LANE")
+        self.assertGreater(int(np.count_nonzero(res_fd.lane_mask_bev > 100)), 8000)
+
+        # 6. WebotsRos2Adapter.decode_ros_image supports bytearray and memoryview zero-copy buffers
+        sample_bgr = np.array([[[11, 22, 33], [44, 55, 66]]], dtype=np.uint8)
+        raw_ba = bytearray(sample_bgr.tobytes())
+        dec_ba = WebotsRos2Adapter.decode_ros_image(2, 1, "bgr8", raw_ba)
+        dec_mv = WebotsRos2Adapter.decode_ros_image(2, 1, "bgr8", memoryview(raw_ba))
+        np.testing.assert_array_equal(dec_ba, sample_bgr)
+        np.testing.assert_array_equal(dec_mv, sample_bgr)
+
+    def test_twinlitenet_detector_webots_frames(self):
+        weights_path = os.path.join(PROJECT_ROOT, "weights", "twinlitenetplus_medium_webots.pth")
+        f0 = os.path.join(PROJECT_ROOT, "captures", "validation_run", "raw_0000.jpg")
+        f400 = os.path.join(PROJECT_ROOT, "captures", "validation_run", "raw_0400.jpg")
+        if TwinLiteNetLaneDetector is None or not os.path.isfile(weights_path) or not os.path.isfile(f0):
+            self.skipTest("TwinLiteNet+ weights or sample Webots captures not present")
+
+        cfg = RacingConfig.for_webots_race(cruise_speed_kmh=22.0, use_yolo=False)
+        det = TwinLiteNetLaneDetector(cfg, weights_path=weights_path)
+        for path in (f0, f400):
+            img = cv2.imread(path, cv2.IMREAD_COLOR)
+            self.assertIsNotNone(img)
+            res = det.process_frame(img)
+            self.assertEqual(res.mode, "RIGHT_LANE")
+            self.assertGreater(res.confidence, 0.5)
+            self.assertTrue(math.isfinite(res.lat_err_m))
+            self.assertTrue(math.isfinite(res.curvature))
+            self.assertIsNotNone(res.lane_mask_bev)
+            self.assertGreater(int(np.count_nonzero(res.lane_mask_bev > 100)), 2000)
+            self.assertIsNotNone(res.lane_center_bev)
+            self.assertGreaterEqual(len(res.lane_center_bev), 2)
+
+        blank = np.zeros((cfg.img_height, cfg.img_width, 3), dtype=np.uint8)
+        det.reset()
+        res_blank = det.process_frame(blank)
+        self.assertEqual(res_blank.mode, "LOST")
+        self.assertEqual(res_blank.confidence, 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
