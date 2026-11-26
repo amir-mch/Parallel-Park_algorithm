@@ -83,14 +83,16 @@ class RacingHUD:
 
         # 1. Project detected curved lane mask / polygon & center trajectory onto camera view
         if lane.lane_mask_bev is not None and ipm_inv is not None:
-            hy = max(0, int((self.cfg.ipm_src_norm[0][1] - 0.02) * h))
+            hy = max(0, int(self.cfg.ipm_src_norm[0][1] * h))
             roi_h = h - hy
             t_shift = np.array(
                 [[1.0, 0.0, 0.0], [0.0, 1.0, -float(hy)], [0.0, 0.0, 1.0]],
                 dtype=np.float64,
             )
             mask_roi = cv2.warpPerspective(lane.lane_mask_bev, t_shift @ ipm_inv, (w, roi_h))
+            mask_roi = cv2.GaussianBlur(mask_roi, (5, 5), 0)
             alpha = mask_roi.astype(np.float32) * (0.32 / 255.0)
+            alpha[alpha < 0.04] = 0.0
             inv_alpha = 1.0 - alpha
             roi_f = vis[hy:, :, :].astype(np.float32)
             roi_f[:, :, 0] *= inv_alpha
@@ -108,7 +110,7 @@ class RacingHUD:
                     & np.isfinite(pts_cam[:, 1])
                     & (pts_cam[:, 0] >= -w)
                     & (pts_cam[:, 0] <= 2 * w)
-                    & (pts_cam[:, 1] >= 0)
+                    & (pts_cam[:, 1] >= hy)
                     & (pts_cam[:, 1] <= 2 * h)
                 )
                 pts_cam = pts_cam[valid_pt]
@@ -140,56 +142,66 @@ class RacingHUD:
                 center_cam = cv2.perspectiveTransform(pts_center, ipm_inv).astype(np.int32)
                 cv2.polylines(vis, [center_cam[0]], False, (255, 255, 0), 2)
 
-        # 2. Mini BEV LiDAR Radar in top-right corner
-        radar_size = min(160, max(120, w // 4))
-        radar = np.full((radar_size, radar_size, 3), (20, 24, 28), dtype=np.uint8)
-        scale_y = radar_size / 30.0  # 30 m forward
-        scale_x = radar_size / 14.0  # ±7 m lateral
-
-        def to_radar(xf: float, yl: float):
-            rx = int(radar_size * 0.5 - yl * scale_x)
-            ry = int(radar_size - 10 - xf * scale_y)
-            return rx, ry
-
-        # Draw ego & adjacent lane corridor lines
-        for lane_idx, col in [(0, (0, 180, 0)), (1, (80, 80, 80)), (-1, (80, 80, 80))]:
-            for xf in range(2, 28, 3):
-                cy = lane.corridor_center_y_m(float(xf), lane_idx)
-                p1 = to_radar(float(xf), cy + 0.46 * self.cfg.lane_width_m)
-                p2 = to_radar(float(xf), cy - 0.46 * self.cfg.lane_width_m)
-                cv2.circle(radar, p1, 1, col, -1)
-                cv2.circle(radar, p2, 1, col, -1)
-
-        # Raw clusters (gray = offroad, yellow = unconfirmed, red = confirmed)
-        for xf, yl, l_idx in fusion.raw_clusters_bev:
-            pt = to_radar(xf, yl)
-            col = (90, 90, 90) if l_idx is None else (0, 200, 255)
-            cv2.circle(radar, pt, 3, col, -1)
-
-        for obs in fusion.confirmed_obstacles:
-            pt = to_radar(obs.x_fwd_m, obs.y_lat_m)
-            cv2.circle(radar, pt, 6, (0, 0, 255), -1)
-            cv2.putText(
-                radar,
-                f"{obs.x_fwd_m:.1f}m",
-                (pt[0] + 6, pt[1]),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.35,
-                (255, 255, 255),
-                1,
-            )
-
-        # Ego car icon
-        cv2.rectangle(
-            radar,
-            (radar_size // 2 - 5, radar_size - 16),
-            (radar_size // 2 + 5, radar_size - 4),
-            (255, 200, 0),
-            -1,
+        has_fusion_data = bool(
+            fusion.raw_clusters_bev
+            or fusion.confirmed_obstacles
+            or fusion.rejected_noise_clusters
+            or fusion.rejected_offroad_clusters
+            or fusion.rejected_camera_only
         )
-        vis[10 : 10 + radar_size, w - radar_size - 10 : w - 10] = radar
 
-        # 3. Telemetry Banner (bounded cleanly left of radar)
+        # 2. Mini BEV LiDAR Radar in top-right corner (shown only when fusion data is active)
+        radar_size = min(160, max(120, w // 4))
+        if has_fusion_data:
+            radar = np.full((radar_size, radar_size, 3), (20, 24, 28), dtype=np.uint8)
+            scale_y = radar_size / 30.0  # 30 m forward
+            scale_x = radar_size / 14.0  # ±7 m lateral
+
+            def to_radar(xf: float, yl: float):
+                rx = int(radar_size * 0.5 - yl * scale_x)
+                ry = int(radar_size - 10 - xf * scale_y)
+                return rx, ry
+
+            # Draw ego & adjacent lane corridor lines
+            for lane_idx, col in [(0, (0, 180, 0)), (1, (80, 80, 80)), (-1, (80, 80, 80))]:
+                for xf in range(2, 28, 3):
+                    cy = lane.corridor_center_y_m(float(xf), lane_idx)
+                    p1 = to_radar(float(xf), cy + 0.46 * self.cfg.lane_width_m)
+                    p2 = to_radar(float(xf), cy - 0.46 * self.cfg.lane_width_m)
+                    cv2.circle(radar, p1, 1, col, -1)
+                    cv2.circle(radar, p2, 1, col, -1)
+
+            # Raw clusters (gray = offroad, yellow = unconfirmed, red = confirmed)
+            for xf, yl, l_idx in fusion.raw_clusters_bev:
+                pt = to_radar(xf, yl)
+                col = (90, 90, 90) if l_idx is None else (0, 200, 255)
+                cv2.circle(radar, pt, 3, col, -1)
+
+            for obs in fusion.confirmed_obstacles:
+                pt = to_radar(obs.x_fwd_m, obs.y_lat_m)
+                cv2.circle(radar, pt, 6, (0, 0, 255), -1)
+                cv2.putText(
+                    radar,
+                    f"{obs.x_fwd_m:.1f}m",
+                    (pt[0] + 6, pt[1]),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.35,
+                    (255, 255, 255),
+                    1,
+                    cv2.LINE_AA,
+                )
+
+            # Ego car icon
+            cv2.rectangle(
+                radar,
+                (radar_size // 2 - 5, radar_size - 16),
+                (radar_size // 2 + 5, radar_size - 4),
+                (255, 200, 0),
+                -1,
+            )
+            vis[10 : 10 + radar_size, w - radar_size - 10 : w - 10] = radar
+
+        # 3. Telemetry Banner (compact semi-transparent card, bounded cleanly left of radar if shown)
         state_col = (
             (0, 0, 255)
             if behavior.state == BehaviorState.EMERGENCY_STOP
@@ -197,8 +209,16 @@ class RacingHUD:
             if "LANE_CHANGE" in behavior.state.value
             else (0, 230, 120)
         )
-        banner_w = min(350, max(220, w - radar_size - 24))
-        cv2.rectangle(vis, (10, 10), (10 + banner_w, 130), (15, 15, 20), -1)
+        max_bw = (w - radar_size - 24) if has_fusion_data else (w - 20)
+        banner_w = min(350, max(220, max_bw))
+        banner_h = 122 if has_fusion_data else 102
+        bx1, by1 = 10, 10
+        bx2, by2 = min(w - 1, bx1 + banner_w), min(h - 1, by1 + banner_h)
+        roi = vis[by1:by2, bx1:bx2].astype(np.float32)
+        vis[by1:by2, bx1:bx2] = (
+            roi * 0.28 + np.array([20.0, 15.0, 15.0], dtype=np.float32) * 0.72
+        ).astype(np.uint8)
+        cv2.rectangle(vis, (bx1, by1), (bx2, by2), (90, 75, 65), 1)
         cv2.putText(
             vis,
             f"STATE: {behavior.state.value}",
@@ -207,6 +227,7 @@ class RacingHUD:
             0.55,
             state_col,
             2,
+            cv2.LINE_AA,
         )
         cv2.putText(
             vis,
@@ -216,6 +237,7 @@ class RacingHUD:
             0.42,
             (230, 230, 230),
             1,
+            cv2.LINE_AA,
         )
         cv2.putText(
             vis,
@@ -225,6 +247,7 @@ class RacingHUD:
             0.40,
             (140, 240, 255),
             1,
+            cv2.LINE_AA,
         )
         cv2.putText(
             vis,
@@ -234,14 +257,17 @@ class RacingHUD:
             0.39,
             (200, 220, 255),
             1,
+            cv2.LINE_AA,
         )
-        cv2.putText(
-            vis,
-            f"FP Rej: n={fusion.rejected_noise_clusters} off={fusion.rejected_offroad_clusters} cam={fusion.rejected_camera_only}",
-            (18, 114),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.39,
-            (180, 255, 180),
-            1,
-        )
+        if has_fusion_data:
+            cv2.putText(
+                vis,
+                f"FP Rej: n={fusion.rejected_noise_clusters} off={fusion.rejected_offroad_clusters} cam={fusion.rejected_camera_only}",
+                (18, 114),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.39,
+                (180, 255, 180),
+                1,
+                cv2.LINE_AA,
+            )
         return vis

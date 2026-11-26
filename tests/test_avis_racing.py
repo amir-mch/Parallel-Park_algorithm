@@ -24,9 +24,13 @@ from avis_racing import (
     FastLaneDetector,
     MockAvisCar,
     ObstacleFusionEngine,
+    RaceStartGate,
     RacingConfig,
     RacingController,
     RacingHUD,
+    StartGateState,
+    StopSignDetection,
+    StopSignDetector,
     TwinLiteNetLaneDetector,
     WebotsRos2Adapter,
     is_port_listening,
@@ -1121,6 +1125,158 @@ class TestAvisRacingPipeline(unittest.TestCase):
         res_blank = det.process_frame(blank)
         self.assertEqual(res_blank.mode, "LOST")
         self.assertEqual(res_blank.confidence, 0.0)
+
+    def test_race_start_gate_state_machine(self):
+        class _StubDetector:
+            def __init__(self):
+                self.flag = False
+                self.bbox = (240, 120, 360, 240)
+                self.calls = 0
+
+            def detect(self, _frame):
+                self.calls += 1
+                if self.flag:
+                    return StopSignDetection(True, 0.91, self.bbox, "YOLO")
+                return StopSignDetection(False, 0.0, None, "NONE")
+
+        cfg = RacingConfig.for_webots_race()
+        stub = _StubDetector()
+        gate = RaceStartGate(
+            cfg,
+            wait_after_clear_s=3.0,
+            clear_confirm_frames=5,
+            detector=stub,
+            rearm_cooldown_s=2.0,
+            race_detect_stride=2,
+            min_race_bbox_px=32,
+        )
+        dummy_img = np.zeros((10, 10, 3), dtype=np.uint8)
+
+        # 1. Scanning before sign appears
+        st = gate.update(dummy_img, dt=0.05)
+        self.assertEqual(st.state, StartGateState.ARMED)
+        self.assertFalse(st.must_stop)
+
+        # 2. First detection transitions immediately to HOLD_SIGN_PRESENT
+        stub.flag = True
+        st = gate.update(dummy_img, dt=0.05)
+        self.assertEqual(st.state, StartGateState.HOLD_SIGN_PRESENT)
+        self.assertTrue(st.must_stop)
+
+        # 3. Brief 3-frame dropout is debounced when sign reappears
+        stub.flag = False
+        for _ in range(3):
+            st = gate.update(dummy_img, dt=0.05)
+            self.assertEqual(st.state, StartGateState.HOLD_SIGN_PRESENT)
+        stub.flag = True
+        st = gate.update(dummy_img, dt=0.05)
+        self.assertEqual(st.state, StartGateState.HOLD_SIGN_PRESENT)
+
+        # 4. Five consecutive absent frames move to COUNTDOWN
+        stub.flag = False
+        for _ in range(4):
+            st = gate.update(dummy_img, dt=0.05)
+            self.assertEqual(st.state, StartGateState.HOLD_SIGN_PRESENT)
+        st = gate.update(dummy_img, dt=0.05)
+        self.assertEqual(st.state, StartGateState.COUNTDOWN)
+        self.assertTrue(st.must_stop)
+        self.assertAlmostEqual(st.countdown_remaining_s, 3.0)
+
+        # 5. Reappearance during COUNTDOWN resets immediately to HOLD_SIGN_PRESENT
+        st = gate.update(dummy_img, dt=1.0)
+        self.assertEqual(st.state, StartGateState.COUNTDOWN)
+        self.assertAlmostEqual(st.countdown_remaining_s, 2.0)
+        stub.flag = True
+        st = gate.update(dummy_img, dt=0.05)
+        self.assertEqual(st.state, StartGateState.HOLD_SIGN_PRESENT)
+        self.assertTrue(st.must_stop)
+
+        # 6. Full clear + 3.0s countdown transitions to RACING; cooldown skips detector calls
+        stub.flag = False
+        for _ in range(5):
+            st = gate.update(dummy_img, dt=0.05)
+        self.assertEqual(st.state, StartGateState.COUNTDOWN)
+        for _ in range(5):
+            st = gate.update(dummy_img, dt=0.5)
+            self.assertEqual(st.state, StartGateState.COUNTDOWN)
+            self.assertTrue(st.must_stop)
+        st = gate.update(dummy_img, dt=0.5)
+        self.assertEqual(st.state, StartGateState.RACING)
+        self.assertFalse(st.must_stop)
+
+        calls_at_go = stub.calls
+        for _ in range(5):
+            st_race = gate.update(dummy_img, dt=0.30)  # 1.5s < 2.0s rearm_cooldown_s
+            self.assertEqual(st_race.state, StartGateState.RACING)
+            self.assertFalse(st_race.must_stop)
+        self.assertEqual(stub.calls, calls_at_go)
+
+        # 7. After cooldown, tiny distant bbox (20x20 < min_race_bbox_px) does not stop the car
+        stub.flag = True
+        stub.bbox = (10, 10, 30, 30)
+        for _ in range(3):
+            st_race = gate.update(dummy_img, dt=0.30)
+            self.assertEqual(st_race.state, StartGateState.RACING)
+            self.assertFalse(st_race.must_stop)
+
+        # 8. Placing a full Stop Sign (120x120) back into path immediately stops and holds
+        stub.bbox = (240, 120, 360, 240)
+        stopped = False
+        for _ in range(2):
+            st_re = gate.update(dummy_img, dt=0.05)
+            if st_re.state == StartGateState.HOLD_SIGN_PRESENT:
+                stopped = True
+                self.assertTrue(st_re.must_stop)
+                break
+        self.assertTrue(stopped)
+
+        # Holding stays stopped; removing sign again runs COUNTDOWN -> RACING cleanly
+        st_hold = gate.update(dummy_img, dt=0.05)
+        self.assertEqual(st_hold.state, StartGateState.HOLD_SIGN_PRESENT)
+        self.assertTrue(st_hold.must_stop)
+        stub.flag = False
+        for _ in range(5):
+            st = gate.update(dummy_img, dt=0.05)
+        self.assertEqual(st.state, StartGateState.COUNTDOWN)
+        self.assertTrue(st.must_stop)
+        for _ in range(6):
+            st = gate.update(dummy_img, dt=0.5)
+        self.assertEqual(st.state, StartGateState.RACING)
+        self.assertFalse(st.must_stop)
+
+    def test_stop_sign_detector_red_octagon_fallback(self):
+        cfg = RacingConfig.for_webots_race()
+        detector = StopSignDetector(cfg, use_yolo=False)
+
+        road = np.full((540, 640, 3), (85, 85, 90), dtype=np.uint8)
+        self.assertFalse(detector.detect(road).detected)
+
+        # Skinny horizontal red bar must not trigger octagon detector
+        stripe_scene = road.copy()
+        cv2.rectangle(stripe_scene, (120, 220), (420, 240), (10, 10, 210), -1)
+        self.assertFalse(detector.detect(stripe_scene).detected)
+
+        # Regular red octagon must trigger HSV_OCTAGON fallback
+        oct_scene = road.copy()
+        cx, cy, r = 320, 180, 60
+        pts = np.array(
+            [
+                [
+                    int(round(cx + r * math.cos(math.radians(22.5 + 45.0 * k)))),
+                    int(round(cy + r * math.sin(math.radians(22.5 + 45.0 * k)))),
+                ]
+                for k in range(8)
+            ],
+            dtype=np.int32,
+        )
+        cv2.fillPoly(oct_scene, [pts], (10, 10, 215))
+        det = detector.detect(oct_scene)
+        self.assertTrue(det.detected)
+        self.assertEqual(det.source, "HSV_OCTAGON")
+        self.assertIsNotNone(det.bbox)
+        x1, y1, x2, y2 = det.bbox
+        self.assertGreater(x2 - x1, 90)
+        self.assertGreater(y2 - y1, 90)
 
 
 if __name__ == "__main__":

@@ -32,13 +32,17 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from avis_racing import (
+    BehaviorCommand,
     BehaviorPlanner,
     BehaviorState,
     FastLaneDetector,
     ObstacleFusionEngine,
+    RaceStartGate,
     RacingConfig,
     RacingController,
     RacingHUD,
+    StartGateState,
+    StartGateStatus,
     TwinLiteNetLaneDetector,
     WebotsRos2Adapter,
     is_port_listening,
@@ -139,6 +143,45 @@ def _stop_bag_recording(proc: Optional[subprocess.Popen], bag_path: str) -> None
     print(f"[INFO] 👁  To view replay images: ros2 run rqt_image_view rqt_image_view")
 
 
+def _draw_start_gate_overlay(vis, gate_status: StartGateStatus) -> None:
+    """Draw start Stop-Sign bounding box and countdown/hold banner onto HUD frame."""
+    det = gate_status.detection
+    if det.detected and det.bbox is not None:
+        x1, y1, x2, y2 = det.bbox
+        cv2.rectangle(vis, (x1, y1), (x2, y2), (0, 60, 255), 3)
+        label = f"STOP SIGN ({det.source} {det.confidence:.2f})"
+        cv2.putText(
+            vis,
+            label,
+            (x1, max(22, y1 - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (0, 80, 255),
+            2,
+            cv2.LINE_AA,
+        )
+
+    if gate_status.state != StartGateState.RACING:
+        h, w = vis.shape[:2]
+        is_countdown = gate_status.state == StartGateState.COUNTDOWN
+        bg_color = (0, 140, 255) if is_countdown else (0, 0, 210)
+        bar_w = min(w - 40, 440)
+        x_left = (w - bar_w) // 2
+        y_top = 122
+        cv2.rectangle(vis, (x_left, y_top), (x_left + bar_w, y_top + 42), bg_color, -1)
+        cv2.rectangle(vis, (x_left, y_top), (x_left + bar_w, y_top + 42), (255, 255, 255), 2)
+        cv2.putText(
+            vis,
+            gate_status.hud_text,
+            (x_left + 16, y_top + 28),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (255, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Run AVIS autonomous racing stack inside Webots webots-rc-car-ros2"
@@ -232,6 +275,17 @@ def main() -> None:
         action="store_true",
         help="Automatically launch rqt_image_view alongside simulation",
     )
+    parser.add_argument(
+        "--no-start-gate",
+        action="store_true",
+        help="Disable start Stop-Sign detection gate and post-removal countdown",
+    )
+    parser.add_argument(
+        "--start-wait-sec",
+        type=float,
+        default=3.0,
+        help="Wait duration in seconds after start Stop Sign is removed (default: 3.0)",
+    )
     args = parser.parse_args()
 
     cfg = RacingConfig.for_webots_race(
@@ -249,6 +303,16 @@ def main() -> None:
     planner = BehaviorPlanner(cfg)
     controller = RacingController(cfg)
     adapter = WebotsRos2Adapter(cfg)
+    start_gate: Optional[RaceStartGate] = (
+        RaceStartGate(cfg, wait_after_clear_s=args.start_wait_sec)
+        if (not args.no_start_gate and args.world == "race")
+        else None
+    )
+    if start_gate is not None:
+        start_gate.warmup()
+    prev_gate_state: Optional[StartGateState] = (
+        start_gate.state if start_gate is not None else None
+    )
     show_hud = not args.no_hud
     # Always render HUD so that /avis/hud is published over ROS 2 for rqt_image_view / ros2 bag
     hud: Optional[RacingHUD] = RacingHUD(cfg)
@@ -401,6 +465,32 @@ def main() -> None:
             if beh_cmd.lane_change_completed:
                 lane_detector.reset()
 
+            gate_status: Optional[StartGateStatus] = None
+            if start_gate is not None:
+                gate_status = start_gate.update(frame.image_bgr, dt=dt)
+                if gate_status.state != prev_gate_state:
+                    if gate_status.state == StartGateState.HOLD_SIGN_PRESENT:
+                        det = gate_status.detection
+                        print(
+                            f"[START_GATE] STOP SIGN DETECTED ({det.source} conf={det.confidence:.2f}) -> HOLDING stationary"
+                        )
+                    elif gate_status.state == StartGateState.COUNTDOWN:
+                        print(
+                            f"[START_GATE] STOP SIGN REMOVED -> waiting {gate_status.countdown_remaining_s:.1f}s before launch"
+                        )
+                    elif gate_status.state == StartGateState.RACING:
+                        print("[START_GATE] GO! Countdown finished -> Autonomous Racing Started!")
+                    prev_gate_state = gate_status.state
+
+                if gate_status.must_stop:
+                    beh_cmd = BehaviorCommand(
+                        state=BehaviorState.EMERGENCY_STOP,
+                        target_lane_offset_m=0.0,
+                        speed_limit_kmh=0.0,
+                        emergency_brake=True,
+                        reason=gate_status.hud_text,
+                    )
+
             ctrl_out = controller.compute(lane_res, beh_cmd, frame.speed_kmh, dt=dt)
             servo, rpm = adapter.apply_control(ctrl_out, behavior_state=beh_cmd.state)
 
@@ -415,6 +505,8 @@ def main() -> None:
                     frame.speed_kmh,
                     ipm_inv=lane_detector.ipm_inverse_matrix,
                 )
+                if gate_status is not None:
+                    _draw_start_gate_overlay(vis, gate_status)
 
             # Publish all perception and mask images to ROS 2 for rqt_image_view / ros2 bag
             da_img = getattr(lane_detector, "last_da_mask", None)

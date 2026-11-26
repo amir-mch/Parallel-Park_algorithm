@@ -14,6 +14,13 @@ from .avis_adapter import (
 )
 from .visualizer import RacingHUD
 from .webots_ros2_adapter import WebotsRos2Adapter
+from .stop_sign_gate import (
+    RaceStartGate,
+    StartGateState,
+    StartGateStatus,
+    StopSignDetection,
+    StopSignDetector,
+)
 
 try:
     from .twinlitenet_detector import TwinLiteNetLaneDetector
@@ -40,4 +47,9 @@ __all__ = [
     "is_port_listening",
     "locate_avis_binary",
     "RacingHUD",
+    "StopSignDetection",
+    "StopSignDetector",
+    "StartGateState",
+    "StartGateStatus",
+    "RaceStartGate",
 ]
