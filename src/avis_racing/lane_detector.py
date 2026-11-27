@@ -75,7 +75,12 @@ class FastLaneDetector:
         self._corridor_k_disp_ema: Optional[float] = None
         self._lat_err_ema: float = 0.0
         self._hp_approach_frames: int = 0
+        self._in_apex_latch: bool = False
         self._rl_mask_ema: Optional[np.ndarray] = None
+        self._med_w_ema: Optional[float] = None
+        self._hud_pts_ema: Optional[np.ndarray] = None
+        self._hud_len_ema: float = 0.0
+        self._hud_coast_frames: int = 0
         self._tophat_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 3))
         self._open_kernel = np.ones((2, 2), dtype=np.uint8)
         self._k_close15 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
@@ -764,6 +769,11 @@ class FastLaneDetector:
             if len(e_idxs)
             else int(np.argmin(g_cnt))
         )
+        if e_idx != 0:
+            cnt = np.roll(cnt, -e_idx, axis=0)
+            g_cnt = np.roll(g_cnt, -e_idx, axis=0)
+            is_sol = np.roll(is_sol, -e_idx, axis=0)
+            e_idx = 0
         max_g = int(np.max(g_cnt))
         if max_g <= 0:
             return None
@@ -889,6 +899,77 @@ class FastLaneDetector:
         return out > 0
 
     @staticmethod
+    def _distance_to_wall_top_extended(
+        wall_mask: np.ndarray, iso_h: int, iso_w: int, pad: int = 50
+    ) -> np.ndarray:
+        """Compute metric distance transform after linearly extending top-clipped walls above BEV."""
+        if not np.any(wall_mask):
+            return np.full((iso_h, iso_w), 99.0, np.float32)
+
+        canvas = np.zeros((iso_h + pad, iso_w + 2 * pad), dtype=np.uint8)
+        canvas[pad : pad + iso_h, pad : pad + iso_w] = wall_mask.astype(np.uint8) * 255
+
+        ys, xs = np.where(wall_mask)
+        r_min = int(np.min(ys))
+        if r_min <= 10 and len(ys) >= 8:
+            top_sel = ys <= r_min + 2
+            x_top = float(np.mean(xs[top_sel]))
+            y_top = float(r_min)
+            dist_top = np.hypot(xs - x_top, ys - y_top)
+            seg_mask = (ys >= r_min + 1) & (ys <= r_min + 28) & (dist_top <= 32.0)
+            if int(np.count_nonzero(seg_mask)) < 6:
+                seg_mask = (ys <= r_min + 28) & (dist_top <= 32.0)
+            if int(np.count_nonzero(seg_mask)) >= 6:
+                xs_s = xs[seg_mask].astype(np.float32)
+                ys_s = ys[seg_mask].astype(np.float32)
+                vx, vy, _x0, _y0 = [
+                    float(v)
+                    for v in cv2.fitLine(
+                        np.column_stack([xs_s, ys_s]), cv2.DIST_HUBER, 0, 0.01, 0.01
+                    ).ravel()
+                ]
+                dx_m = x_top - float(np.mean(xs_s))
+                dy_m = y_top - float(np.mean(ys_s))
+                if dx_m * vx + dy_m * vy < 0.0:
+                    vx, vy = -vx, -vy
+                if vy <= 0.05:
+                    ext_len = 45.0
+                    p0 = (int(round(x_top + pad)), int(round(y_top + pad)))
+                    p1_y = min(y_top + pad, y_top + pad + ext_len * vy)
+                    p1 = (
+                        int(round(x_top + pad + ext_len * vx)),
+                        int(round(p1_y)),
+                    )
+                    cv2.line(canvas, p0, p1, 255, thickness=1)
+
+        dt_pad = cv2.distanceTransform((canvas == 0).astype(np.uint8), cv2.DIST_L2, 5) * np.float32(0.10)
+        return dt_pad[pad : pad + iso_h, pad : pad + iso_w]
+
+    @staticmethod
+    def _trim_hud_tail_hooks(pts: np.ndarray, k_use: float) -> np.ndarray:
+        """Trim trailing HUD centerline points that exhibit far-end curling or sign reversal."""
+        out = pts
+        for _ in range(5):
+            if len(out) < 5:
+                break
+            d_prev2 = out[-3] - out[-4]
+            d_prev1 = out[-2] - out[-3]
+            d_tip = out[-1] - out[-2]
+            ds_tip = float(math.hypot(float(d_tip[0]), float(d_tip[1])))
+            th_prev2 = math.atan2(float(d_prev2[1]), float(d_prev2[0]))
+            th_prev1 = math.atan2(float(d_prev1[1]), float(d_prev1[0]))
+            th_tip = math.atan2(float(d_tip[1]), float(d_tip[0]))
+            d_th_prev = math.atan2(math.sin(th_prev1 - th_prev2), math.cos(th_prev1 - th_prev2))
+            d_th_tip = math.atan2(math.sin(th_tip - th_prev1), math.cos(th_tip - th_prev1))
+            curv_spike = (abs(d_th_tip) / max(0.25, ds_tip) > 0.30) and (abs(k_use) < 0.14)
+            sign_flip = (d_th_tip * d_th_prev < 0.0) and (abs(d_th_tip - d_th_prev) > 0.22)
+            if curv_spike or sign_flip:
+                out = out[:-1]
+            else:
+                break
+        return out
+
+    @staticmethod
     def _resample_smooth_polyline(pts: list, step_m: float = 0.45) -> np.ndarray:
         """Resample 2D metric polyline evenly by arc length and smooth gently."""
         if len(pts) < 3:
@@ -963,13 +1044,114 @@ class FastLaneDetector:
         )
 
         lane_mask_bev: Optional[np.ndarray] = None
-        if (
+        lane_center_bev: Optional[np.ndarray] = None
+
+        p_filt: Optional[np.ndarray] = None
+        hud_decay = 1.0
+        if q_draw_m is not None and len(q_draw_m) >= 2:
+            p_raw = np.asarray(q_draw_m, dtype=np.float32)
+            seg_r = np.hypot(np.diff(p_raw[:, 0]), np.diff(p_raw[:, 1]))
+            l_raw = float(np.sum(seg_r))
+            step_nom = max(0.25, l_raw / max(1, len(p_raw) - 1))
+            if self._hud_pts_ema is not None and len(self._hud_pts_ema) >= 2:
+                prev = self._hud_pts_ema
+                a_len = 0.35 if l_raw >= self._hud_len_ema else 0.65
+                self._hud_len_ema = a_len * l_raw + (1.0 - a_len) * self._hud_len_ema
+                k_target = max(2, min(len(p_raw), int(round(self._hud_len_ema / step_nom)) + 1))
+                p_filt = p_raw[:k_target].copy()
+                m_ov = min(k_target, len(prev))
+                if m_ov >= 1:
+                    e_k = np.hypot(p_filt[:m_ov, 0] - prev[:m_ov, 0], p_filt[:m_ov, 1] - prev[:m_ov, 1])
+                    a_innov = np.clip(0.18 + (0.55 - 0.18) * ((e_k - 0.08) / 0.30), 0.18, 0.55)
+                    a_curv = float(np.clip(abs(k_use) / 0.35, 0.18, 0.42))
+                    a_k = np.maximum(a_innov, a_curv).astype(np.float32)
+                    p_filt[:m_ov] = a_k[:, None] * p_filt[:m_ov] + (1.0 - a_k[:, None]) * prev[:m_ov]
+                if len(p_filt) >= 5:
+                    # 1-pass interior spatial smoothing for kink-free HUD curve & ribbon edges
+                    p_sm = p_filt.copy()
+                    p_sm[1:-1] = 0.20 * p_filt[:-2] + 0.60 * p_filt[1:-1] + 0.20 * p_filt[2:]
+                    p_filt = p_sm
+            else:
+                p_filt = p_raw.copy()
+                self._hud_len_ema = l_raw
+            self._hud_pts_ema = p_filt.copy()
+            self._hud_coast_frames = 0
+        elif self._hud_pts_ema is not None and self._hud_coast_frames < 3:
+            self._hud_coast_frames += 1
+            p_filt = self._hud_pts_ema
+            hud_decay = 0.75 ** self._hud_coast_frames
+        else:
+            self._hud_pts_ema = None
+            self._hud_len_ema = 0.0
+            self._hud_coast_frames = 0
+
+        if p_filt is not None and len(p_filt) >= 2 and (
+            corridor is not None or self._corridor_cache is not None
+        ):
+            if corridor is not None:
+                iso_h, iso_w = corridor.shape[:2]
+            else:
+                iso_w, iso_h = self._corridor_cache[4], self._corridor_cache[5]
+            x_off = float(self.cfg.bev_x_offset_m)
+            p_rib = p_filt
+            if float(p_rib[0, 0]) > x_off + 0.15:
+                dx0 = float(p_rib[1, 0] - p_rib[0, 0])
+                dy0 = float(p_rib[1, 1] - p_rib[0, 1])
+                if dx0 > 0.08:
+                    y_bot = float(p_rib[0, 1]) - (float(p_rib[0, 0]) - x_off) * (dy0 / dx0)
+                    p_rib = np.vstack([np.array([[x_off, y_bot]], dtype=np.float32), p_rib])
+            dp = np.gradient(p_rib, axis=0)
+            norms = np.maximum(1e-4, np.hypot(dp[:, 0], dp[:, 1]))
+            nx = -dp[:, 1] / norms
+            ny = dp[:, 0] / norms
+            left_w = 0.37 * float(self.cfg.lane_width_m)
+            right_w = 0.43 * float(self.cfg.lane_width_m)
+            pts_l = p_rib + left_w * np.column_stack([nx, ny])
+            pts_r = p_rib - right_w * np.column_stack([nx, ny])
+            sx_iso = float(iso_w - 1) / float(self.cfg.bev_meters_x)
+            sy_iso = float(iso_h - 1) / float(self.cfg.bev_meters_y)
+
+            def _to_iso_px(pts_m: np.ndarray) -> np.ndarray:
+                col = 0.5 * float(iso_w - 1) - pts_m[:, 1] * sx_iso
+                row = float(iso_h - 1) - (pts_m[:, 0] - x_off) * sy_iso
+                return np.column_stack([col, row])
+
+            poly_iso = np.vstack([_to_iso_px(pts_l), _to_iso_px(pts_r)[::-1]])
+            mask_iso = np.zeros((iso_h, iso_w), dtype=np.float32)
+            cv2.fillPoly(mask_iso, [np.rint(poly_iso).astype(np.int32)], 1.0)
+            if corridor is not None:
+                mask_iso *= corridor.astype(np.float32)
+            if s_lat is not None:
+                s_bound = (
+                    np.clip((s_lat - (lane_shift + 0.14)) / 0.16, 0.0, 1.0)
+                    * np.clip(((s_hi - 0.16) - s_lat) / 0.16, 0.0, 1.0)
+                )
+                mask_iso *= s_bound
+            mask_iso[:4, :] = 0.0
+            mask_iso = cv2.GaussianBlur(mask_iso, (3, 3), 0) * np.float32(hud_decay)
+            if self._rl_mask_ema is None or self._rl_mask_ema.shape != mask_iso.shape:
+                self._rl_mask_ema = mask_iso.copy()
+            else:
+                # Temporal EMA suppresses corner mask jitter while staying clipped inside corridor
+                a_hud = 0.48
+                blended = a_hud * mask_iso + (1.0 - a_hud) * self._rl_mask_ema
+                if corridor is not None:
+                    blended *= corridor.astype(np.float32)
+                if s_lat is not None:
+                    blended *= s_bound
+                self._rl_mask_ema = blended
+            mask_u8_iso = np.clip(self._rl_mask_ema * 255.0, 0.0, 255.0).astype(np.uint8)
+            lane_mask_bev = cv2.resize(
+                mask_u8_iso,
+                (self.cfg.bev_width, self.cfg.bev_height),
+                interpolation=cv2.INTER_LINEAR,
+            )
+        elif (
             rl_u8 is not None
             and s_lat is not None
             and corridor is not None
             and np.any(rl_u8)
         ):
-            # Render soft anti-aliased mask at isotropic metric resolution and clip EMA to current corridor
             rl_gate = cv2.dilate(rl_u8, self._k_geo5) > 0
             corr_f = corridor.astype(np.float32)
             mask_iso = (
@@ -995,15 +1177,20 @@ class FastLaneDetector:
         else:
             self._rl_mask_ema = None
 
-        lane_center_bev: Optional[np.ndarray] = None
-        if q_draw_m is not None and len(q_draw_m) >= 2:
-            q_vis = q_draw_m[q_draw_m[:, 0] >= float(self.cfg.bev_x_offset_m) + 0.1]
+        if p_filt is not None and len(p_filt) >= 2:
+            q_vis = p_filt[p_filt[:, 0] >= float(self.cfg.bev_x_offset_m) + 0.1]
             if len(q_vis) >= 2:
-                q_bx = 0.5 * (self.cfg.bev_width - 1.0) - (
-                    q_vis[:, 1] / self.cfg.meters_per_pixel_x
+                q_bx = np.clip(
+                    0.5 * (self.cfg.bev_width - 1.0)
+                    - (q_vis[:, 1] / self.cfg.meters_per_pixel_x),
+                    0.0,
+                    self.cfg.bev_width - 1.0,
                 )
-                q_by = (self.cfg.bev_height - 1.0) - (
-                    (q_vis[:, 0] - float(self.cfg.bev_x_offset_m)) / self.cfg.meters_per_pixel_y
+                q_by = np.clip(
+                    (self.cfg.bev_height - 1.0)
+                    - ((q_vis[:, 0] - float(self.cfg.bev_x_offset_m)) / self.cfg.meters_per_pixel_y),
+                    1.0,
+                    self.cfg.bev_height - 1.0,
                 )
                 lane_center_bev = np.column_stack([q_bx, q_by]).astype(np.float32)
 
@@ -1030,10 +1217,15 @@ class FastLaneDetector:
         self, bev_mask: np.ndarray, t0: float
     ) -> LaneDetectionResult:
         self._rl_mask_ema = None
+        self._med_w_ema = None
+        self._hud_pts_ema = None
+        self._hud_len_ema = 0.0
+        self._hud_coast_frames = 0
         self._corridor_k_prev_ema = 0.0
         self._corridor_k_disp_ema = None
         self._lat_err_ema = 0.0
         self._hp_approach_frames = 0
+        self._in_apex_latch = False
         return LaneDetectionResult(
             confidence=0.0,
             lat_err_m=0.0,
@@ -1167,6 +1359,7 @@ class FastLaneDetector:
         rows_c = np.where(corridor.any(axis=1))[0]
         if len(rows_c) == 0:
             return _wall_tangent_fallback()
+
         r_bot = int(rows_c[-1])
         geo = np.full((iso_h, iso_w), -1, dtype=np.int32)
         cur_u8 = np.zeros((iso_h, iso_w), dtype=np.uint8)
@@ -1193,14 +1386,8 @@ class FastLaneDetector:
 
         n_L = int(np.count_nonzero(wall_L))
         n_R = int(np.count_nonzero(wall_R))
-        if has_R and has_L and n_R < 25 and n_L >= 60:
-            has_R = False
-            wall_R = np.zeros_like(wall_R)
-        elif has_L and has_R and n_L < 25 and n_R >= 60:
-            has_L = False
-            wall_L = np.zeros_like(wall_L)
 
-        # 3. Extend FOV-clipped borders and compute continuous interior-weighted s_lat
+        # 3. Extend FOV-clipped borders and compute continuous interior-weighted & width-blended s_lat
         wall_L_ext = (
             self._extend_wall_to_bottom(wall_L, fov_iso, iso_h, iso_w) if has_L else wall_L
         )
@@ -1208,22 +1395,24 @@ class FastLaneDetector:
             self._extend_wall_to_bottom(wall_R, fov_iso, iso_h, iso_w) if has_R else wall_R
         )
         d_R = (
-            cv2.distanceTransform((~wall_R_ext).astype(np.uint8), cv2.DIST_L2, 5) * 0.10
+            self._distance_to_wall_top_extended(wall_R_ext, iso_h, iso_w)
             if has_R
             else np.full((iso_h, iso_w), 99.0, np.float32)
         )
         d_L = (
-            cv2.distanceTransform((~wall_L_ext).astype(np.uint8), cv2.DIST_L2, 5) * 0.10
+            self._distance_to_wall_top_extended(wall_L_ext, iso_h, iso_w)
             if has_L
             else np.full((iso_h, iso_w), 99.0, np.float32)
         )
         if has_R and has_L:
+            c_R = float(np.clip((n_R - 8.0) / 24.0, 0.0, 1.0))
+            c_L = float(np.clip((n_L - 8.0) / 24.0, 0.0, 1.0))
             ys_le, xs_le = np.where(wall_L_ext)
             ys_re, xs_re = np.where(wall_R_ext)
             il_top, il_bot = int(np.argmin(ys_le)), int(np.argmax(ys_le))
             ir_top, ir_bot = int(np.argmin(ys_re)), int(np.argmax(ys_re))
             d_end_L = np.full_like(d_L, 99.0)
-            if ys_le[il_top] > 2:
+            if ys_le[il_top] > 10:
                 d_end_L = np.minimum(
                     d_end_L,
                     np.hypot(x_m - x_m[ys_le[il_top], xs_le[il_top]], y_m - y_m[ys_le[il_top], xs_le[il_top]]),
@@ -1234,7 +1423,7 @@ class FastLaneDetector:
                     np.hypot(x_m - x_m[ys_le[il_bot], xs_le[il_bot]], y_m - y_m[ys_le[il_bot], xs_le[il_bot]]),
                 )
             d_end_R = np.full_like(d_R, 99.0)
-            if ys_re[ir_top] > 2:
+            if ys_re[ir_top] > 10:
                 d_end_R = np.minimum(
                     d_end_R,
                     np.hypot(x_m - x_m[ys_re[ir_top], xs_re[ir_top]], y_m - y_m[ys_re[ir_top], xs_re[ir_top]]),
@@ -1246,16 +1435,23 @@ class FastLaneDetector:
                 )
             w_int_L = np.clip(np.maximum(0.0, d_end_L - d_L) / 0.35, 0.01, 1.0)
             w_int_R = np.clip(np.maximum(0.0, d_end_R - d_R) / 0.35, 0.01, 1.0)
+            w_L = np.maximum(1e-4, c_L * w_int_L)
+            w_R = np.maximum(1e-4, c_R * w_int_R)
             both_int = corr_bool & (w_int_L > 0.5) & (w_int_R > 0.5)
-            med_w = (
-                float(np.median((d_R + d_L)[both_int]))
-                if int(np.count_nonzero(both_int)) >= 20
-                else W_road
+            if int(np.count_nonzero(both_int)) >= 20:
+                med_w_raw = float(np.median((d_R + d_L)[both_int]))
+                self._med_w_ema = (
+                    med_w_raw
+                    if self._med_w_ema is None
+                    else (0.35 * med_w_raw + 0.65 * self._med_w_ema)
+                )
+            med_w_eff = W_road if self._med_w_ema is None else self._med_w_ema
+            beta = float(
+                np.clip((med_w_eff - 1.25 * W_lane) / (0.35 * W_lane), 0.0, 1.0)
             )
-            if 0.65 * W_lane <= med_w <= 1.38 * W_lane:
-                s_lat = W_lane * (d_R / np.maximum(0.5, d_R + d_L))
-            else:
-                s_lat = (w_int_R * d_R + w_int_L * (W_road - d_L)) / (w_int_R + w_int_L)
+            s_1L = W_lane * (d_R / np.maximum(0.5, d_R + d_L))
+            s_2L = (w_R * d_R + w_L * (W_road - d_L)) / np.maximum(1e-4, w_R + w_L)
+            s_lat = (1.0 - beta) * s_1L + beta * s_2L
         elif has_R:
             s_lat = d_R.copy()
         elif has_L:
@@ -1267,8 +1463,9 @@ class FastLaneDetector:
         lane_shift = max(0.0, float(target_lane_offset_m))
         s_lo = lane_shift - 0.05
         s_hi = lane_shift + W_lane
-        valid_reach = corr_bool & ((d_R <= s_hi + 1.0) | (d_L <= W_road + 0.6))
+        valid_reach = corr_bool & ((d_R <= s_hi + 0.75) if has_R else (d_L <= W_road + 0.6))
         rl_u8 = (valid_reach & (s_lat >= s_lo) & (s_lat <= s_hi)).astype(np.uint8)
+        rl_u8[:4, :] = 0
         nr, r_lbl, r_stats, _ = cv2.connectedComponentsWithStats(rl_u8, connectivity=8)
         if nr > 1:
             valid_lids = [
@@ -1314,10 +1511,28 @@ class FastLaneDetector:
             rings = g_map[ys_rl, xs_rl]
             n_r = g_max + 1
             counts = np.bincount(rings, minlength=n_r)
-            top_hits = np.bincount(
-                rings, weights=(ys_rl <= 2).astype(np.float64), minlength=n_r
+            border_mask = (
+                (ys_rl <= 6)
+                | (xs_rl <= 5)
+                | (xs_rl >= iso_w - 6)
             )
-            err = np.abs(s_lat[ys_rl, xs_rl] - target_s)
+            side_far_mask = fov_side_iso[ys_rl, xs_rl] & (ys_rl < (iso_h // 2))
+            border_hits = np.bincount(
+                rings,
+                weights=border_mask.astype(np.float64),
+                minlength=n_r,
+            )
+            side_far_hits = np.bincount(
+                rings,
+                weights=side_far_mask.astype(np.float64),
+                minlength=n_r,
+            )
+            s_ring = s_lat[ys_rl, xs_rl]
+            s_min = np.full(n_r, 99.0, dtype=np.float32)
+            s_max = np.full(n_r, -99.0, dtype=np.float32)
+            np.minimum.at(s_min, rings, s_ring)
+            np.maximum.at(s_max, rings, s_ring)
+            err = np.abs(s_ring - target_s)
             min_err = np.full(n_r, 99.0, dtype=np.float32)
             np.minimum.at(min_err, rings, err)
             w = np.exp(-0.5 * (err / 0.25) ** 2)
@@ -1326,11 +1541,27 @@ class FastLaneDetector:
             wy_sum = np.bincount(rings, weights=w * y_m[ys_rl, xs_rl], minlength=n_r)
             pts = []
             for s in range(n_r):
-                if counts[s] < 8 or min_err[s] > 0.75 or w_sum[s] < 1e-4:
+                if counts[s] < 8 or min_err[s] > 0.50 or w_sum[s] < 1e-4:
                     continue
-                if s >= 2 and (top_hits[s] / counts[s]) > 0.20:
-                    continue
+                if s >= 2 and (border_hits[s] / counts[s]) > 0.04:
+                    break
+                if s >= 5 and (
+                    (side_far_hits[s] / counts[s]) > 0.20
+                    or s_min[s] > target_s - 0.05
+                    or s_max[s] < target_s + 0.05
+                ):
+                    break
                 pts.append((float(wx_sum[s] / w_sum[s]), float(wy_sum[s] / w_sum[s])))
+            for _ in range(3):
+                if len(pts) < 5:
+                    break
+                th_prev = math.atan2(pts[-2][1] - pts[-3][1], pts[-2][0] - pts[-3][0])
+                th_tip = math.atan2(pts[-1][1] - pts[-2][1], pts[-1][0] - pts[-2][0])
+                d_th = math.atan2(math.sin(th_tip - th_prev), math.cos(th_tip - th_prev))
+                if abs(d_th) > 0.25:
+                    pts.pop()
+                else:
+                    break
             return pts
 
         cx_i = iso_w // 2
@@ -1342,7 +1573,7 @@ class FastLaneDetector:
             elif ri < iso_h - 4:
                 break
 
-        base_s = 0.50 * W_lane + float(target_lane_offset_m)
+        base_s = 0.56 * W_lane + float(target_lane_offset_m)
         Q_vis_pts = _trace_centerline(base_s)
         dth_signed = 0.0
         k_geom = 0.0
@@ -1362,59 +1593,46 @@ class FastLaneDetector:
                     dth_signed = abs(dth_signed)
                 k_geom = abs(dth_signed) / max(2.2, arc_len * 0.80)
 
-        turn_in_clr = 8.8
-        wide_s_frac = 0.78
-        in_tight_right_apex = (
-            has_L and (not has_R) and (str_clr <= turn_in_clr and len(Q_vis_pts) < 22)
-        )
-        # Latch ONLY genuine 180-deg tight right hairpins (not 90-deg bends) while approaching with right wall visible
-        if (
-            abs(target_lane_offset_m) < 0.15
-            and has_R
-            and str_clr > turn_in_clr
-            and dth_signed < -0.55
-            and k_geom > 0.095
-        ):
-            self._hp_approach_frames = 45
-        elif str_clr <= turn_in_clr:
-            self._hp_approach_frames = 0
-        else:
-            self._hp_approach_frames = max(0, self._hp_approach_frames - 1)
-
-        hold_wide_entry = (
-            abs(target_lane_offset_m) < 0.15
-            and self._hp_approach_frames > 0
-            and str_clr > turn_in_clr
-        )
-        # Smooth continuous Ackermann rear-axle off-tracking cushion on right turns (stays inside right lane)
-        right_k_ema = max(0.0, -self._corridor_k_ema)
-        offtrack_m = (
-            float(np.clip(6.5 * right_k_ema, 0.0, 0.65))
-            if abs(target_lane_offset_m) < 0.15
-            else 0.0
-        )
-        effective_s = base_s + offtrack_m
-        if hold_wide_entry:
-            target_s = wide_s_frac * W_lane
-            effective_s = target_s
-            Q_pts = _trace_centerline(target_s, use_full_corr=True)
-            if len(Q_pts) < 3:
-                Q_pts = Q_vis_pts
-        elif abs(target_lane_offset_m) < 0.15 and (
-            offtrack_m > 0.12 or (dth_signed < -0.30 and k_geom > 0.08)
-        ):
-            if dth_signed < -0.30 and k_geom > 0.08:
-                blend_apex = float(np.clip((str_clr - 5.5) / 3.5, 0.0, 1.0))
-                target_s = max(
-                    effective_s, (0.58 + (wide_s_frac - 0.58) * blend_apex) * W_lane
+        turn_in_clr = 9.2
+        right_curb_stub = (
+            int(
+                np.count_nonzero(
+                    (all_iso_u8 > 0) & (x_m <= 5.6) & (y_m <= -1.2) & (y_m >= -2.6)
                 )
-            else:
-                target_s = effective_s
-            effective_s = target_s
-            Q_pts = _trace_centerline(target_s, use_full_corr=True)
-            if len(Q_pts) < 3:
-                Q_pts = Q_vis_pts
+            )
+            >= 6
+        )
+        right_wall_blocking = right_curb_stub or bool(
+            has_R and np.any(wall_R & (x_m <= 6.0) & (y_m >= -2.5))
+        )
+        if self._in_apex_latch:
+            in_tight_right_apex = (
+                (not right_wall_blocking)
+                and has_L
+                and (not has_R)
+                and (str_clr <= 12.4 and len(Q_vis_pts) < 22)
+            )
         else:
+            in_tight_right_apex = (
+                (not right_wall_blocking)
+                and has_L
+                and (not has_R)
+                and (str_clr <= 8.4 and len(Q_vis_pts) < 22)
+            )
+        self._in_apex_latch = in_tight_right_apex
+        # Curvature-proportional Ackermann off-tracking compensation on right turns:
+        # keeps rear wheels well clear of the inner solid white curb while staying centered on straights.
+        self._hp_approach_frames = 0
+        hold_wide_entry = False
+        k_right = max(
+            0.0,
+            -self._corridor_k_ema,
+            k_geom if dth_signed < -0.15 else 0.0,
+        )
+        offtrack_comp = min(0.38, 1.8 * k_right)
+        effective_s = base_s + offtrack_comp
+        Q_pts = _trace_centerline(effective_s) if offtrack_comp > 0.05 else Q_vis_pts
+        if len(Q_pts) < 3:
             Q_pts = Q_vis_pts
 
         if len(Q_pts) < 3 and has_L and (not has_R) and len(pts_L_ord) >= 6:
@@ -1480,22 +1698,11 @@ class FastLaneDetector:
                     max(0.25, float(Q[kn_t, 0] - Q[0, 0])),
                 )
                 th_near = float(np.clip(th_near, -0.70, 0.70))
-            if hold_wide_entry:
-                # Damped lateral error during wide-entry setup so pp_steer + cte_steer never double-count
-                e_true_raw = float(np.clip(0.35 * y_bot, -0.45, 0.45))
-            elif (not in_tight_right_apex) and len(Q) >= 3:
-                x_bot = float(
-                    np.median(
-                        x_m[iso_h - 8 :, max(0, cx_i - 4) : min(iso_w, cx_i + 5)][bot_ego_mask]
-                    )
-                )
-                dx_proj = max(0.0, x_bot - 3.3)
-                e_proj = y_bot * math.cos(th_near) - dx_proj * math.sin(th_near)
-                e_true_raw = float(np.clip(e_proj, -3.5, 3.5))
-            else:
-                e_true_raw = float(np.clip(y_bot, -3.5, 3.5))
-                if in_tight_right_apex:
-                    e_true_raw = min(e_true_raw, 0.0)
+            # Use direct near-BEV lateral deviation y_bot (never backward-project tangent on curves,
+            # which invents fake positive CTE on right turns and pushes the car over the dashed centerline).
+            e_true_raw = float(np.clip(y_bot, -3.5, 3.5))
+            if in_tight_right_apex:
+                e_true_raw = min(e_true_raw, 0.0)
         else:
             e_true_raw = float(np.clip(Q[0, 1], -3.5, 3.5))
         self._lat_err_ema = 0.55 * e_true_raw + 0.45 * self._lat_err_ema
@@ -1503,76 +1710,83 @@ class FastLaneDetector:
         # 5. Pure Pursuit curvature + physics-calibrated Ackermann curb-clearance bound
         dists = np.hypot(Q[:, 0], Q[:, 1])
         k_curve_est = max(abs(self._corridor_k_ema), k_geom)
-        ld_min = max(5.2, float(self.cfg.bev_x_offset_m) + 0.9)
-        ld_max = max(6.8, float(self.cfg.bev_x_offset_m) + 2.3)
-        ld_base = float(np.clip(ld_max / (1.0 + 1.8 * k_curve_est), ld_min, ld_max))
-        if hold_wide_entry:
-            ld_tgt = float(self.cfg.bev_x_offset_m) + 0.5
-        elif str_clr > 7.5 and k_geom > 0.08:
+        ld_min = max(4.8, float(self.cfg.bev_x_offset_m) + 0.5)
+        ld_max = max(6.4, float(self.cfg.bev_x_offset_m) + 2.0)
+        ld_base = float(np.clip(ld_max / (1.0 + 2.2 * k_curve_est), ld_min, ld_max))
+        if str_clr > 7.5 and k_geom > 0.08:
             ld_tgt = min(ld_base, max(ld_min, str_clr - 1.5))
         else:
             ld_tgt = ld_base
         idx_pp = int(np.argmin(np.abs(dists - ld_tgt)))
         xp, yp = float(Q[idx_pp, 0]), float(Q[idx_pp, 1])
-        k_pp = float(np.clip((2.0 * yp) / max(4.0, xp * xp + yp * yp), -0.22, 0.22))
+        k_pp = float(np.clip((2.0 * yp) / max(4.0, xp * xp + yp * yp), -0.28, 0.28))
 
-        if hold_wide_entry:
-            # Heading-damped gentle wide-entry drift: max +0.028 left (<= servo -2), freely straightens right if overshot
-            k_wide_pd = (
-                0.028 * (effective_s - s_ego) + 0.09 * th_near
-                if np.any(bot_ego_mask)
-                else 0.0
-            )
-            k_pp = float(np.clip(k_wide_pd, -0.045, 0.028))
-        else:
-            if in_tight_right_apex:
-                far_mask = (dists >= ld_tgt) & (dists <= 9.5)
-                if np.any(far_mask):
-                    qf = Q[far_mask]
-                    k_far = float(
-                        np.min((2.0 * qf[:, 1]) / np.maximum(4.0, qf[:, 0] ** 2 + qf[:, 1] ** 2))
-                    )
-                    if k_far < k_pp:
-                        k_pp = float(np.clip(0.30 * k_pp + 0.70 * k_far, -0.22, 0.22))
-                k_wall = min(0.22, 1.0 / max(3.5, str_clr - 4.5))
-                k_pp = min(k_pp, -k_wall)
+        # Do not cut inward before reaching a tight hairpin tangent point while the straight
+        # inner white curb is still right next to the front bumper.
+        if right_wall_blocking and k_geom > 0.10 and k_pp < -0.020:
+            k_pp = -0.020
 
-            # Decisive turn-in authority once outer curve reaches turn_in_clr
-            if str_clr <= turn_in_clr and k_geom > 0.085 and abs(dth_signed) > 0.40:
-                k_bend = math.copysign(min(0.22, 1.50 * k_geom), dth_signed)
+        # Proactive curve-entry Pure Pursuit: only look past ld_tgt once inner right curb clears
+        # so the vehicle never cuts across the inner white border before reaching the tangent point.
+        if (not right_wall_blocking) and k_geom > 0.06 and abs(dth_signed) > 0.25:
+            far_mask_entry = (dists >= ld_tgt) & (dists <= 7.5)
+            if np.any(far_mask_entry):
+                qf_e = Q[far_mask_entry]
+                k_vals = (2.0 * qf_e[:, 1]) / np.maximum(4.0, qf_e[:, 0] ** 2 + qf_e[:, 1] ** 2)
+                w_far = 0.45 if (str_clr <= 10.5 or k_geom > 0.12) else 0.30
                 if dth_signed < 0.0:
-                    k_pp = min(k_pp, k_bend)
+                    k_far_e = float(np.min(k_vals))
+                    if k_far_e < k_pp:
+                        k_pp = float(np.clip((1.0 - w_far) * k_pp + w_far * k_far_e, -0.28, 0.28))
                 else:
-                    k_pp = max(k_pp, k_bend)
+                    k_far_e = float(np.max(k_vals))
+                    if k_far_e > k_pp:
+                        k_pp = float(np.clip((1.0 - w_far) * k_pp + w_far * k_far_e, -0.28, 0.28))
 
-        # Early speed-only deceleration preview so coasting BmwX5 slows down before hairpin entry
+        if in_tight_right_apex:
+            far_mask = (dists >= ld_tgt) & (dists <= 9.0)
+            if np.any(far_mask):
+                qf = Q[far_mask]
+                k_far = float(
+                    np.min((2.0 * qf[:, 1]) / np.maximum(4.0, qf[:, 0] ** 2 + qf[:, 1] ** 2))
+                )
+                if k_far < k_pp:
+                    k_pp = float(np.clip(0.35 * k_pp + 0.65 * k_far, -0.28, 0.28))
+            r_chord = max(
+                3.5,
+                (str_clr * str_clr - 2.25 * W_lane * W_lane) / max(1.0, 3.0 * W_lane),
+            )
+            k_wall = min(0.28, 1.0 / r_chord)
+            if str_clr <= 11.4:
+                k_wall = max(k_wall, 0.21)
+            k_pp = min(k_pp, -k_wall)
+
+        # Decisive turn-in authority once outer curve reaches turn_in_clr and inner curb is clear
+        if (not right_wall_blocking) and str_clr <= turn_in_clr and k_geom > 0.085 and abs(dth_signed) > 0.35:
+            k_bend = math.copysign(min(0.28, 1.50 * k_geom), dth_signed)
+            if dth_signed < 0.0:
+                k_pp = min(k_pp, k_bend)
+            else:
+                k_pp = max(k_pp, k_bend)
+
+        # Early speed-only deceleration preview so vehicle slows cleanly before hairpin entry
         k_clr_spd = (
-            min(0.22, max(0.0, (14.0 - str_clr) / 4.2) * 0.22)
-            if str_clr < 14.0
+            min(0.28, max(0.0, (14.5 - str_clr) / 4.2) * 0.28)
+            if str_clr < 14.5
             else 0.0
         )
 
-        if has_R and abs(target_lane_offset_m) < 0.15 and (not in_tight_right_apex):
-            wR_mask = wall_R & (x_m <= 5.6)
-            if np.any(wR_mask):
-                xw = x_m[wR_mask]
-                yw = y_m[wR_mask]
-                c_min = 1.05 if hold_wide_entry else 0.75
-                denom = np.maximum(4.0, xw * xw + yw * yw - c_min * c_min)
-                k_right_lim = float(np.clip(np.max((2.0 * (yw + c_min)) / denom), -0.22, 0.08))
-                if k_pp < k_right_lim:
-                    k_pp = k_right_lim
-
         self._corridor_k_ema = 0.78 * k_pp + 0.22 * self._corridor_k_ema
-        k_use = float(np.clip(self._corridor_k_ema, -0.22, 0.22))
+        k_use = float(np.clip(self._corridor_k_ema, -0.28, 0.28))
         k_spd = max(
             abs(k_use),
-            min(0.22, 1.15 * k_geom),
+            min(0.28, 1.25 * k_geom),
             k_clr_spd,
-            0.14 if hold_wide_entry else 0.0,
         )
         q_draw_m = (
-            self._resample_smooth_polyline(Q_vis_pts, step_m=0.45)
+            self._trim_hud_tail_hooks(
+                self._resample_smooth_polyline(Q_vis_pts, step_m=0.45), k_use
+            )
             if len(Q_vis_pts) >= 2
             else np.empty((0, 2), np.float32)
         )
@@ -1864,7 +2078,12 @@ class FastLaneDetector:
         self._corridor_k_disp_ema = None
         self._lat_err_ema = 0.0
         self._hp_approach_frames = 0
+        self._in_apex_latch = False
         self._rl_mask_ema = None
+        self._med_w_ema = None
+        self._hud_pts_ema = None
+        self._hud_len_ema = 0.0
+        self._hud_coast_frames = 0
 
     @property
     def ipm_inverse_matrix(self) -> Optional[np.ndarray]:

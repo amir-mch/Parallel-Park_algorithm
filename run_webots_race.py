@@ -199,7 +199,7 @@ def main() -> None:
         choices=["race", "city_mat"],
         help="Webots world to launch",
     )
-    parser.add_argument("--max-speed", type=float, default=38.0, help="Cruise speed in km/h (max 50)")
+    parser.add_argument("--max-speed", type=float, default=32.0, help="Cruise speed in km/h (max 50)")
     parser.add_argument(
         "--mode",
         type=str,
@@ -445,10 +445,17 @@ def main() -> None:
             dt = max(0.01, min(0.1, now - last_step_t))
             last_step_t = now
 
-            lane_res = lane_detector.process_frame(
-                frame.image_bgr,
-                allow_left_of_yellow=(planner.state == BehaviorState.LANE_CHANGE_LEFT),
-            )
+            if TwinLiteNetLaneDetector is not None and isinstance(lane_detector, TwinLiteNetLaneDetector):
+                lane_res = lane_detector.process_frame(
+                    frame.image_bgr,
+                    allow_left_of_yellow=(planner.state == BehaviorState.LANE_CHANGE_LEFT),
+                    compute_yellow_mask=adapter.has_yellow_mask_subscribers(),
+                )
+            else:
+                lane_res = lane_detector.process_frame(
+                    frame.image_bgr,
+                    allow_left_of_yellow=(planner.state == BehaviorState.LANE_CHANGE_LEFT),
+                )
             fusion_res = fusion_engine.update(
                 lidar_data=frame.lidar,
                 lane_res=lane_res,
@@ -466,7 +473,7 @@ def main() -> None:
                 lane_detector.reset()
 
             gate_status: Optional[StartGateStatus] = None
-            if start_gate is not None:
+            if start_gate is not None and prev_gate_state != StartGateState.RACING:
                 gate_status = start_gate.update(frame.image_bgr, dt=dt)
                 if gate_status.state != prev_gate_state:
                     if gate_status.state == StartGateState.HOLD_SIGN_PRESENT:
@@ -495,7 +502,10 @@ def main() -> None:
             servo, rpm = adapter.apply_control(ctrl_out, behavior_state=beh_cmd.state)
 
             vis = None
-            if hud is not None:
+            need_hud = hud is not None and (
+                show_hud or bool(args.save_frames_dir) or adapter.has_hud_subscribers()
+            )
+            if need_hud:
                 vis = hud.render(
                     frame.image_bgr,
                     lane_res,

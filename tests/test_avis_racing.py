@@ -5,6 +5,7 @@ import os
 import socket
 import sys
 import threading
+import time
 import unittest
 import cv2
 import numpy as np
@@ -781,23 +782,24 @@ class TestAvisRacingPipeline(unittest.TestCase):
 
     def test_webots_race_config_preset_and_servo_rpm_mapping(self):
         cfg = RacingConfig.for_webots_race(cruise_speed_kmh=22.0, use_yolo=False)
-        self.assertAlmostEqual(cfg.wheelbase_m, 2.995)
+        self.assertAlmostEqual(cfg.wheelbase_m, 2.55)
         self.assertAlmostEqual(cfg.lane_width_m, 3.72)
         self.assertFalse(cfg.prefer_right_of_yellow)
         self.assertFalse(cfg.mask_ego_hood)
         self.assertAlmostEqual(cfg.max_poly_quad_coeff, 0.0050)
 
         # Steering sign convention (+left / -right rad -> -6..+6 Webots /servo)
-        self.assertEqual(WebotsRos2Adapter.steering_rad_to_servo(0.50, prev_servo=0), -6)
-        self.assertEqual(WebotsRos2Adapter.steering_rad_to_servo(-0.50, prev_servo=0), 6)
+        max_rad = WebotsRos2Adapter.MAX_STEERING_ANGLE_RAD
+        self.assertEqual(WebotsRos2Adapter.steering_rad_to_servo(max_rad, prev_servo=0), -6)
+        self.assertEqual(WebotsRos2Adapter.steering_rad_to_servo(-max_rad, prev_servo=0), 6)
         self.assertEqual(WebotsRos2Adapter.steering_rad_to_servo(0.0, prev_servo=0), 0)
         # Hysteresis around +/-0.5 step boundary prevents chattering
-        rad_055_step = -(0.55 / 6.0) * 0.50
+        rad_055_step = -(0.55 / 6.0) * max_rad
         self.assertEqual(
             WebotsRos2Adapter.steering_rad_to_servo(rad_055_step, prev_servo=0, hysteresis=0.15),
             0,
         )
-        rad_070_step = -(0.70 / 6.0) * 0.50
+        rad_070_step = -(0.70 / 6.0) * max_rad
         self.assertEqual(
             WebotsRos2Adapter.steering_rad_to_servo(rad_070_step, prev_servo=0, hysteresis=0.15),
             1,
@@ -1098,6 +1100,31 @@ class TestAvisRacingPipeline(unittest.TestCase):
         np.testing.assert_array_equal(dec_ba, sample_bgr)
         np.testing.assert_array_equal(dec_mv, sample_bgr)
 
+        # 7. Partial/early-exiting right wall on a right curve must not hook centerline left at top
+        detector.reset()
+        bev_rcurve = np.full((bh, bw, 3), (32, 32, 35), dtype=np.uint8)
+        ys_curve = np.linspace(0, bh - 1, 80)
+        # Right wall curves sharply right and exits FOV halfway up
+        rx_curve = _ypx(-0.5 * w_lane) + 0.0045 * np.maximum(0.0, bh - 120 - ys_curve) ** 2
+        lx_curve = _ypx(+1.5 * w_lane) + 0.0025 * np.maximum(0.0, bh - 140 - ys_curve) ** 2
+        pts_rc = np.column_stack([rx_curve, ys_curve]).astype(np.int32)
+        pts_lc = np.column_stack([lx_curve, ys_curve]).astype(np.int32)
+        cv2.polylines(bev_rcurve, [pts_rc], False, (245, 245, 245), 6)
+        cv2.polylines(bev_rcurve, [pts_lc], False, (245, 245, 245), 6)
+        # Center dashed line following right curve
+        cx_curve = 0.5 * (rx_curve + lx_curve)
+        for seg_s in range(0, len(ys_curve) - 6, 10):
+            pts_seg = np.column_stack([cx_curve[seg_s : seg_s + 5], ys_curve[seg_s : seg_s + 5]]).astype(np.int32)
+            cv2.polylines(bev_rcurve, [pts_seg], False, (240, 240, 240), 5)
+        cam_rcurve = cv2.warpPerspective(bev_rcurve, m_inv, (w, h), borderValue=(32, 32, 35))
+        cam_rcurve[: int((cfg.ipm_src_norm[0][1] - 0.01) * h), :] = (180, 150, 120)
+        res_rc = detector.process_frame(cam_rcurve)
+        self.assertEqual(res_rc.mode, "RIGHT_LANE")
+        if res_rc.lane_center_bev is not None and len(res_rc.lane_center_bev) >= 4:
+            # Far end (last two points, lowest y_px) must continue rightward or straight, never hook sharply left
+            p_prev, p_tip = res_rc.lane_center_bev[-2], res_rc.lane_center_bev[-1]
+            self.assertGreaterEqual(float(p_tip[0] - p_prev[0]), -8.0)
+
     def test_twinlitenet_detector_webots_frames(self):
         weights_path = os.path.join(PROJECT_ROOT, "weights", "twinlitenetplus_medium_webots.pth")
         f0 = os.path.join(PROJECT_ROOT, "captures", "validation_run", "raw_0000.jpg")
@@ -1277,6 +1304,226 @@ class TestAvisRacingPipeline(unittest.TestCase):
         x1, y1, x2, y2 = det.bbox
         self.assertGreater(x2 - x1, 90)
         self.assertGreater(y2 - y1, 90)
+
+    def test_webots_adapter_skips_image_publish_without_subscribers(self):
+        class _DummyStamp:
+            pass
+
+        class _DummyClock:
+            def now(self):
+                return self
+
+            def to_msg(self):
+                return _DummyStamp()
+
+        class _DummyNode:
+            def get_clock(self):
+                return _DummyClock()
+
+        class _DummyImgMsg:
+            def __init__(self):
+                class _Hdr:
+                    stamp = None
+                    frame_id = ""
+
+                self.header = _Hdr()
+                self.height = 0
+                self.width = 0
+                self.is_bigendian = 0
+                self.encoding = ""
+                self.step = 0
+                self.data = b""
+
+        class _DummyPub:
+            def __init__(self, sub_count: int):
+                self.sub_count = sub_count
+                self.published = []
+
+            def get_subscription_count(self) -> int:
+                return self.sub_count
+
+            def publish(self, msg):
+                self.published.append(msg)
+
+        adapter = WebotsRos2Adapter(RacingConfig.for_webots_race())
+        adapter._node = _DummyNode()
+        adapter._msg_types["Image"] = _DummyImgMsg
+        sample = np.zeros((16, 20, 3), dtype=np.uint8)
+
+        pub_idle = _DummyPub(sub_count=0)
+        adapter.publish_image(pub_idle, sample)
+        self.assertEqual(len(pub_idle.published), 0)
+
+        pub_active = _DummyPub(sub_count=1)
+        adapter.publish_image(pub_active, sample)
+        self.assertEqual(len(pub_active.published), 1)
+
+    def test_top_clipped_left_wall_without_right_wall_does_not_leak_or_hook(self):
+        cfg = RacingConfig.for_webots_race(cruise_speed_kmh=22.0, use_yolo=False)
+        detector = FastLaneDetector(cfg)
+        bh, bw = cfg.bev_height, cfg.bev_width
+        h, w = cfg.img_height, cfg.img_width
+        w_lane = cfg.lane_width_m
+
+        def _ypx(yl: float) -> int:
+            return int(round(0.5 * bw - yl / cfg.meters_per_pixel_x))
+
+        src_norm = np.array(cfg.ipm_src_norm, dtype=np.float32)
+        cam_pts = np.column_stack([src_norm[:, 0] * w, src_norm[:, 1] * h]).astype(np.float32)
+        half_lane_frac = 0.5 * (w_lane / cfg.bev_meters_x)
+        bev_pts = np.array(
+            [
+                [(0.5 - half_lane_frac) * bw, 0.0],
+                [(0.5 + half_lane_frac) * bw, 0.0],
+                [(0.5 + half_lane_frac) * bw, bh - 1.0],
+                [(0.5 - half_lane_frac) * bw, bh - 1.0],
+            ],
+            dtype=np.float32,
+        )
+        m_inv = cv2.getPerspectiveTransform(bev_pts, cam_pts)
+
+        # Diagonal right-curving left solid boundary reaching top of BEV, no right boundary
+        bev = np.full((bh, bw, 3), (32, 32, 35), dtype=np.uint8)
+        ys = np.linspace(0, bh - 1, 90)
+        lx = _ypx(+1.4 * w_lane) + 0.0028 * np.maximum(0.0, bh - 40 - ys) ** 2
+        pts_l = np.column_stack([lx, ys]).astype(np.int32)
+        cv2.polylines(bev, [pts_l], False, (245, 245, 245), 6)
+
+        # Visible center dashes spaced 1 lane width (w_lane) right of left wall
+        cx = lx + w_lane / cfg.meters_per_pixel_x
+        for seg_s in range(0, len(ys) - 5, 10):
+            pts_c = np.column_stack([cx[seg_s : seg_s + 5], ys[seg_s : seg_s + 5]]).astype(np.int32)
+            cv2.polylines(bev, [pts_c], False, (240, 240, 240), 5)
+
+        cam = cv2.warpPerspective(bev, m_inv, (w, h), borderValue=(32, 32, 35))
+        cam[: int((cfg.ipm_src_norm[0][1] - 0.01) * h), :] = (180, 150, 120)
+
+        res = detector.process_frame(cam)
+        self.assertEqual(res.mode, "RIGHT_LANE")
+        self.assertIsNotNone(res.lane_mask_bev)
+        self.assertIsNotNone(res.lane_center_bev)
+
+        # Near top of BEV (rows 12..int(0.35*bh)), green mask must stay right of center dashes
+        top_ys, top_xs = np.where(res.lane_mask_bev[: int(0.35 * bh), :] > 120)
+        if len(top_ys) > 0:
+            dash_x_at_y = np.interp(top_ys, ys, cx)
+            frac_right = float(np.mean(top_xs >= dash_x_at_y - 4.0))
+            self.assertGreater(frac_right, 0.92)
+
+        # Cyan centerline tip must continue rightward/upward, never hook back left
+        self.assertGreaterEqual(len(res.lane_center_bev), 4)
+        p_prev, p_tip = res.lane_center_bev[-2], res.lane_center_bev[-1]
+        self.assertGreaterEqual(float(p_tip[0] - p_prev[0]), -4.0)
+
+    def test_webots_adapter_wheel_speed_feedback_and_fallback(self):
+        class _DummyWheelMsg:
+            def __init__(self, data: float):
+                self.data = data
+
+        adapter = WebotsRos2Adapter(RacingConfig.for_webots_race())
+        self.assertFalse(adapter.has_real_wheel_speed())
+        self.assertAlmostEqual(adapter.estimated_speed_kmh, 0.0)
+
+        # Fresh finite /wheel_speed telemetry overrides open-loop speed
+        adapter._on_wheel_speed(_DummyWheelMsg(27.4))
+        self.assertTrue(adapter.has_real_wheel_speed())
+        self.assertAlmostEqual(adapter.estimated_speed_kmh, 27.4, places=3)
+
+        # Non-finite values are ignored without corrupting state
+        adapter._on_wheel_speed(_DummyWheelMsg(float("nan")))
+        self.assertAlmostEqual(adapter.estimated_speed_kmh, 27.4, places=3)
+
+        # When /wheel_speed goes stale, observer falls back smoothly from synced _est_speed_kmh
+        adapter._wheel_speed_stamp_s -= 2.0
+        self.assertFalse(adapter.has_real_wheel_speed())
+        self.assertAlmostEqual(adapter.estimated_speed_kmh, 27.4, places=3)
+
+        adapter._connected = True
+        adapter._node = object()
+        adapter._publish_int8 = lambda *_args: None
+        adapter._publish_int16 = lambda *_args: None
+        adapter._publish_bool = lambda *_args: None
+        adapter._publish_str = lambda *_args: None
+        adapter._last_ctrl_t = time.monotonic() - 0.1
+        adapter.apply_control(
+            ControlOutput(
+                steering_rad=0.0,
+                steering_cmd=0.0,
+                target_speed_kmh=40.0,
+                throttle=0.8,
+                brake=0.0,
+            )
+        )
+        self.assertGreater(adapter.estimated_speed_kmh, 27.4)
+
+    def test_hud_temporal_stability_and_smooth_width_blending(self):
+        cfg = RacingConfig.for_webots_race(cruise_speed_kmh=22.0, use_yolo=False)
+        detector = FastLaneDetector(cfg)
+        bh, bw = cfg.bev_height, cfg.bev_width
+        h, w = cfg.img_height, cfg.img_width
+        w_lane = cfg.lane_width_m
+
+        def _ypx(yl: float) -> int:
+            return int(round(0.5 * bw - yl / cfg.meters_per_pixel_x))
+
+        src_norm = np.array(cfg.ipm_src_norm, dtype=np.float32)
+        cam_pts = np.column_stack([src_norm[:, 0] * w, src_norm[:, 1] * h]).astype(np.float32)
+        half_lane_frac = 0.5 * (w_lane / cfg.bev_meters_x)
+        bev_pts = np.array(
+            [
+                [(0.5 - half_lane_frac) * bw, 0.0],
+                [(0.5 + half_lane_frac) * bw, 0.0],
+                [(0.5 + half_lane_frac) * bw, bh - 1.0],
+                [(0.5 - half_lane_frac) * bw, bh - 1.0],
+            ],
+            dtype=np.float32,
+        )
+        m_inv = cv2.getPerspectiveTransform(bev_pts, cam_pts)
+
+        def _render_scene(road_width_mult: float, drop_right_wall: bool = False) -> np.ndarray:
+            bev = np.full((bh, bw, 3), (32, 32, 35), dtype=np.uint8)
+            x_r = _ypx(-0.5 * w_lane)
+            x_l = _ypx((road_width_mult - 0.5) * w_lane)
+            if not drop_right_wall:
+                cv2.line(bev, (x_r, 0), (x_r, bh - 1), (245, 245, 245), 6)
+            cv2.line(bev, (x_l, 0), (x_l, bh - 1), (245, 245, 245), 6)
+            if road_width_mult > 1.5:
+                x_c = _ypx(+0.5 * w_lane)
+                for y0 in range(10, bh - 20, 42):
+                    cv2.line(bev, (x_c, y0), (x_c, y0 + 20), (240, 240, 240), 5)
+            cam = cv2.warpPerspective(bev, m_inv, (w, h), borderValue=(32, 32, 35))
+            cam[: int((cfg.ipm_src_norm[0][1] - 0.01) * h), :] = (180, 150, 120)
+            return cam
+
+        # 1. Warm up steady 2-lane scene and measure max centerline shift under 1-frame right-wall dropout
+        cam_2l = _render_scene(2.0, drop_right_wall=False)
+        res_prev = None
+        for _ in range(5):
+            res_prev = detector.process_frame(cam_2l)
+        self.assertIsNotNone(res_prev.lane_center_bev)
+
+        cam_drop = _render_scene(2.0, drop_right_wall=True)
+        res_drop = detector.process_frame(cam_drop)
+        self.assertIsNotNone(res_drop.lane_center_bev)
+        m_ov = min(len(res_prev.lane_center_bev), len(res_drop.lane_center_bev))
+        self.assertGreaterEqual(m_ov, 4)
+        shift_px = np.linalg.norm(
+            res_drop.lane_center_bev[:m_ov] - res_prev.lane_center_bev[:m_ov], axis=1
+        )
+        # Innovation-adaptive filter damps 1-frame wall flicker well below raw snap (< 10 BEV px)
+        self.assertLess(float(np.mean(shift_px)), 10.0)
+
+        # 2. Smooth road-width narrowing across old 1.38*W_lane threshold produces continuous median mask center
+        detector.reset()
+        centers = []
+        for mult in (1.50, 1.40, 1.36, 1.30):
+            res_w = detector.process_frame(_render_scene(mult, drop_right_wall=False))
+            self.assertIsNotNone(res_w.lane_mask_bev)
+            xs_m = np.where(res_w.lane_mask_bev[bh // 2 :, :] > 100)[1]
+            self.assertGreater(len(xs_m), 50)
+            centers.append(float(np.median(xs_m)))
+        # Step across 1.40 -> 1.36 must be continuous (<< old ~1.85m = ~50 px jump)
+        self.assertLess(abs(centers[2] - centers[1]), 14.0)
 
 
 if __name__ == "__main__":

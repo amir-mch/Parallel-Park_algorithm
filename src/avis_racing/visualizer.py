@@ -90,11 +90,19 @@ class RacingHUD:
                 dtype=np.float64,
             )
             mask_roi = cv2.warpPerspective(lane.lane_mask_bev, t_shift @ ipm_inv, (w, roi_h))
-            mask_roi = cv2.GaussianBlur(mask_roi, (5, 5), 0)
-            alpha = mask_roi.astype(np.float32) * (0.32 / 255.0)
-            alpha[alpha < 0.04] = 0.0
+            mask_roi = cv2.GaussianBlur(mask_roi, (3, 3), 0)
+            alpha = mask_roi.astype(np.float32) * (0.34 / 255.0)
+            alpha[alpha < 0.06] = 0.0
+            roi_u8 = vis[hy:, :, :]
+            # Never tint bright white road markings so lane lines stay crisp and bleed-free
+            white_paint = (
+                (roi_u8[:, :, 0] > 145)
+                & (roi_u8[:, :, 1] > 145)
+                & (roi_u8[:, :, 2] > 145)
+            )
+            alpha[white_paint] = 0.0
             inv_alpha = 1.0 - alpha
-            roi_f = vis[hy:, :, :].astype(np.float32)
+            roi_f = roi_u8.astype(np.float32)
             roi_f[:, :, 0] *= inv_alpha
             roi_f[:, :, 1] = roi_f[:, :, 1] * inv_alpha + 195.0 * alpha
             roi_f[:, :, 2] = roi_f[:, :, 2] * inv_alpha + 75.0 * alpha
@@ -115,13 +123,15 @@ class RacingHUD:
                 )
                 pts_cam = pts_cam[valid_pt]
                 if len(pts_cam) >= 2:
+                    pts_sub = np.rint(pts_cam * 16.0).astype(np.int32)
                     cv2.polylines(
                         vis,
-                        [pts_cam.astype(np.int32)],
+                        [pts_sub],
                         False,
                         (255, 255, 0),
                         2,
                         cv2.LINE_AA,
+                        shift=4,
                     )
         elif lane.left_poly_px is not None and lane.right_poly_px is not None and ipm_inv is not None:
             bh = self.cfg.bev_height

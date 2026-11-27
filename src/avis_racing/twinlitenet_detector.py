@@ -312,6 +312,7 @@ class TwinLiteNetLaneDetector(FastLaneDetector):
         config: Optional[RacingConfig] = None,
         weights_path: Optional[str] = None,
         device: Optional[str] = None,
+        use_fp16: bool = False,
     ):
         super().__init__(config)
         if not weights_path:
@@ -325,6 +326,9 @@ class TwinLiteNetLaneDetector(FastLaneDetector):
             self.device = torch.device(device)
         else:
             self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        self.use_fp16 = bool(use_fp16 and self.device.type == "cuda")
+        if self.device.type == "cuda":
+            torch.backends.cudnn.benchmark = True
 
         self.model = _TwinLiteNetPlusMedium().to(self.device)
         state = torch.load(weights_path, map_location="cpu", weights_only=True)
@@ -333,7 +337,9 @@ class TwinLiteNetLaneDetector(FastLaneDetector):
 
         # Warm up kernels on dummy input at Webots camera padded size (544x640)
         dummy = torch.zeros((1, 3, 544, 640), dtype=torch.float32, device=self.device)
-        with torch.no_grad():
+        with torch.inference_mode(), torch.amp.autocast(
+            "cuda", dtype=torch.float16, enabled=self.use_fp16
+        ):
             _ = self.model(dummy)
         if self.device.type == "cuda":
             torch.cuda.synchronize()
@@ -344,30 +350,41 @@ class TwinLiteNetLaneDetector(FastLaneDetector):
         self.last_submode: str = "INIT"
         self.last_da_mask: Optional[np.ndarray] = None
         self.last_ll_mask: Optional[np.ndarray] = None
+        self.last_yellow_mask: Optional[np.ndarray] = None
 
     def reset(self) -> None:
         super().reset()
         self.last_submode = "INIT"
 
-    @torch.no_grad()
-    def infer_masks(self, bgr_frame: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """Run FP32 TwinLiteNet+ Medium inference and return binary (H, W) DA and LL masks (0/255)."""
+    @torch.inference_mode()
+    def _infer_masks_and_ll_prob(
+        self, bgr_frame: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Run TwinLiteNet+ Medium inference and return (da_mask, ll_mask, ll_prob float32)."""
         h0, w0 = bgr_frame.shape[:2]
         img_lb, pad_h, pad_w = _letterbox_for_img(bgr_frame, new_shape=640)
         h_lb, w_lb = img_lb.shape[:2]
 
         chw = np.ascontiguousarray(img_lb[:, :, ::-1].transpose(2, 0, 1))
         inp = torch.from_numpy(chw).unsqueeze(0).to(self.device, dtype=torch.float32) / 255.0
-        out_da, out_ll = self.model(inp)
+        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=self.use_fp16):
+            out_da, out_ll = self.model(inp)
 
         da_p = out_da[:, :, pad_h : (h_lb - pad_h), pad_w : (w_lb - pad_w)]
         ll_p = out_ll[:, :, pad_h : (h_lb - pad_h), pad_w : (w_lb - pad_w)]
         if da_p.shape[2:] != (h0, w0):
-            da_p = F.interpolate(da_p, size=(h0, w0), mode="bilinear", align_corners=False)
-            ll_p = F.interpolate(ll_p, size=(h0, w0), mode="bilinear", align_corners=False)
+            da_p = F.interpolate(da_p.float(), size=(h0, w0), mode="bilinear", align_corners=False)
+            ll_p = F.interpolate(ll_p.float(), size=(h0, w0), mode="bilinear", align_corners=False)
 
-        da_mask = (torch.argmax(da_p, dim=1).squeeze(0).byte().cpu().numpy() > 0).astype(np.uint8) * 255
-        ll_mask = (torch.argmax(ll_p, dim=1).squeeze(0).byte().cpu().numpy() > 0).astype(np.uint8) * 255
+        da_mask = (da_p[:, 1] > da_p[:, 0]).squeeze(0).to(torch.uint8).mul_(255).cpu().numpy()
+        ll_prob = F.softmax(ll_p.float(), dim=1)[:, 1].squeeze(0).cpu().numpy().astype(np.float32)
+        ll_mask = (ll_prob >= 0.50).astype(np.uint8) * 255
+        return da_mask, ll_mask, ll_prob
+
+    @torch.inference_mode()
+    def infer_masks(self, bgr_frame: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Run TwinLiteNet+ Medium inference and return binary DA/LL masks (0/255)."""
+        da_mask, ll_mask, _ = self._infer_masks_and_ll_prob(bgr_frame)
         return da_mask, ll_mask
 
     def _compute_iso_road_gray(
@@ -397,6 +414,7 @@ class TwinLiteNetLaneDetector(FastLaneDetector):
         bgr_frame: np.ndarray,
         target_lane_offset_m: float = 0.0,
         allow_left_of_yellow: bool = False,
+        compute_yellow_mask: bool = True,
     ) -> LaneDetectionResult:
         """Segment road/lane markings with TwinLiteNet+ Medium and solve right-lane geometry."""
         t0 = time.perf_counter()
@@ -407,17 +425,30 @@ class TwinLiteNetLaneDetector(FastLaneDetector):
         _fov_u8, _, _, _, iso_w, iso_h, _, _x_m, _y_m, _r_m = self._corridor_cache
         M_iso = self._fast_iso_cache[0]
 
-        _da_mask, ll_mask = self.infer_masks(bgr_frame)
+        _da_mask, ll_mask, ll_prob = self._infer_masks_and_ll_prob(bgr_frame)
         self.last_da_mask = _da_mask
         self.last_ll_mask = ll_mask
 
-        # Also extract and cache yellow mask and filtered edges statelessly for rqt_image_view / ros2 bag
-        hsv = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2HSV)
-        self.last_yellow_mask = cv2.inRange(hsv, np.array([14, 70, 70]), np.array([38, 255, 255]))
+        # Compute yellow mask only when requested (e.g. active ROS 2 /avis/yellow_mask subscriber)
+        if compute_yellow_mask:
+            hsv = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2HSV)
+            self.last_yellow_mask = cv2.inRange(hsv, np.array([14, 70, 70]), np.array([38, 255, 255]))
+        else:
+            self.last_yellow_mask = None
         self.last_raw_mask = ll_mask
-        ll_iso = (
-            cv2.warpPerspective(ll_mask, M_iso, (iso_w, iso_h), flags=cv2.INTER_LINEAR) > 25
-        ).astype(np.uint8) * 255
+        # Zero-lag spatial hysteresis on continuous BEV lane probabilities prevents 1-px wall splits
+        ll_prob_iso = cv2.warpPerspective(ll_prob, M_iso, (iso_w, iso_h), flags=cv2.INTER_LINEAR)
+        strong = ll_prob_iso >= 0.55
+        weak_u8 = (ll_prob_iso >= 0.25).astype(np.uint8)
+        n_cc, cc_lbl = cv2.connectedComponents(weak_u8, connectivity=8)
+        if n_cc > 1 and np.any(strong):
+            keep_lut = np.zeros(n_cc, dtype=bool)
+            strong_lbls = np.unique(cc_lbl[strong])
+            keep_lut[strong_lbls] = True
+            keep_lut[0] = False
+            ll_iso = keep_lut[cc_lbl].astype(np.uint8) * 255
+        else:
+            ll_iso = (ll_prob_iso >= 0.50).astype(np.uint8) * 255
         iso_gray, dark_frac = self._compute_iso_road_gray(bgr_frame, M_iso, iso_w, iso_h)
 
         res = self._detect_right_lane_2d(

@@ -142,14 +142,14 @@ class RacingConfig:
 
     @classmethod
     def for_webots_race(
-        cls, cruise_speed_kmh: float = 38.0, use_yolo: bool = False
+        cls, cruise_speed_kmh: float = 32.0, use_yolo: bool = False
     ) -> "RacingConfig":
-        """Factory preset calibrated for webots-rc-car-ros2 worlds/race.wbt (BmwX5)."""
+        """Factory preset calibrated for webots-rc-car-ros2 worlds/race.wbt (CitroenCZero)."""
         capped_speed = float(max(5.0, min(50.0, cruise_speed_kmh)))
         return cls(
             control_hz=30.0,
             steer_unit="rad",
-            max_steer_deg=28.65,
+            max_steer_deg=31.51,
             img_width=640,
             img_height=540,
             bev_width=400,
@@ -171,22 +171,22 @@ class RacingConfig:
             prefer_right_of_yellow=False,
             mask_ego_hood=False,
             cruise_speed_kmh=capped_speed,
-            min_curve_speed_kmh=8.0,
-            max_lateral_accel_mps2=3.00,
+            min_curve_speed_kmh=11.5,
+            max_lateral_accel_mps2=3.20,
             lane_change_speed_kmh=min(28.0, capped_speed),
             follow_min_speed_kmh=10.0,
             use_yolo=use_yolo,
-            wheelbase_m=2.995,
-            max_steer_rate_rad_s=2.40,
-            curve_steer_rate_rad_s=4.50,
+            wheelbase_m=2.55,
+            max_steer_rate_rad_s=2.60,
+            curve_steer_rate_rad_s=4.80,
             lane_change_steer_rate_rad_s=2.80,
             steer_ema_alpha=0.45,
             curve_steer_ema_alpha=0.85,
             latency_comp_sec=0.08,
             lookahead_dist_m=4.5,
-            soft_zone_lat_err_m=0.28,
+            soft_zone_lat_err_m=0.20,
             pp_gain=1.45,
-            pp_kp_cte=0.75,
+            pp_kp_cte=1.40,
             pp_smith_gain=0.25,
             pp_ld_base_m=3.8,
             pp_ld_speed_gain=0.22,

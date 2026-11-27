@@ -1,5 +1,6 @@
 """ROS 2 Digital Twin Adapter for webots-rc-car-ros2 (my_driver.py topics)."""
 
+import math
 import time
 from typing import Any, Callable, Optional, Tuple
 import numpy as np
@@ -14,12 +15,13 @@ class WebotsRos2Adapter:
     """Bridges FastLaneDetector/RacingController with my_driver.py over ROS 2 topics.
 
     Topics matching webots-rc-car-ros2 controllers/my_driver/my_driver.py:
-      - Subscribes: /camera_raw (sensor_msgs/Image bgr8), /motor_status (std_msgs/Int8)
+      - Subscribes: /camera_raw (sensor_msgs/Image bgr8), /motor_status (std_msgs/Int8),
+                    /wheel_speed (std_msgs/Float32 km/h)
       - Publishes:  /servo (Int8 [-6..6]), /motor_speed (Int16 [-500..500]),
                     /motor_cmd (String 'x'), /LEDs (Int8 [0..7]), /brake_light (Bool)
     """
 
-    MAX_STEERING_ANGLE_RAD: float = 0.50
+    MAX_STEERING_ANGLE_RAD: float = 0.55
     MAX_SERVO_STEPS: int = 6
     MAX_KMH: float = 50.0
     MAX_RPM: float = 500.0
@@ -52,6 +54,9 @@ class WebotsRos2Adapter:
         self._latest_stamp_s: float = 0.0
         self._motor_status: int = 0
         self._est_speed_kmh: float = 0.0
+        self._wheel_speed_kmh: Optional[float] = None
+        self._wheel_speed_stamp_s: float = -1.0
+        self._wheel_speed_timeout_s: float = 0.5
 
         self._last_ctrl_t: Optional[float] = None
         self._last_servo: int = 0
@@ -136,6 +141,22 @@ class WebotsRos2Adapter:
     def _on_motor_status(self, msg: Any) -> None:
         self._motor_status = int(msg.data)
 
+    def _on_wheel_speed(self, msg: Any) -> None:
+        """Store latest actual vehicle speed (km/h) from /wheel_speed."""
+        val = float(msg.data)
+        if math.isfinite(val):
+            spd = max(0.0, val)
+            self._wheel_speed_kmh = spd
+            self._wheel_speed_stamp_s = time.monotonic()
+            self._est_speed_kmh = spd
+
+    def has_real_wheel_speed(self, now: Optional[float] = None) -> bool:
+        """Return True when fresh /wheel_speed telemetry has been received recently."""
+        if self._wheel_speed_kmh is None:
+            return False
+        ref_t = time.monotonic() if now is None else float(now)
+        return (ref_t - self._wheel_speed_stamp_s) <= self._wheel_speed_timeout_s
+
     def _publish_int8(self, pub: Any, val: int) -> None:
         msg = self._msg_types["Int8"]()
         msg.data = int(val)
@@ -165,12 +186,13 @@ class WebotsRos2Adapter:
         import rclpy
         from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
         from sensor_msgs.msg import Image
-        from std_msgs.msg import Bool, Int8, Int16, String
+        from std_msgs.msg import Bool, Float32, Int8, Int16, String
 
         self._rclpy = rclpy
         self._msg_types = {
             "Image": Image,
             "Bool": Bool,
+            "Float32": Float32,
             "Int8": Int8,
             "Int16": Int16,
             "String": String,
@@ -195,6 +217,9 @@ class WebotsRos2Adapter:
         self._node.create_subscription(Image, "/camera_raw", self._on_camera, qos_cam)
         self._node.create_subscription(
             Int8, "/motor_status", self._on_motor_status, qos_be
+        )
+        self._node.create_subscription(
+            Float32, "/wheel_speed", self._on_wheel_speed, qos_be
         )
 
         self._pub_servo = self._node.create_publisher(Int8, "/servo", qos_be)
@@ -276,10 +301,15 @@ class WebotsRos2Adapter:
             return None
 
         self._frame_dirty = False
+        speed_kmh = (
+            float(self._wheel_speed_kmh)
+            if self.has_real_wheel_speed()
+            else float(self._est_speed_kmh)
+        )
         return SensorFrame(
             image_bgr=self._latest_frame,
             lidar=np.empty((0, 3), dtype=np.float32),
-            speed_kmh=float(self._est_speed_kmh),
+            speed_kmh=speed_kmh,
             timestamp_s=self._latest_stamp_s,
         )
 
@@ -345,18 +375,21 @@ class WebotsRos2Adapter:
                 self._publish_int8(self._pub_leds, led_sig)
                 self._last_led_signal = led_sig
 
-        # Open-loop speed observer (my_driver publishes binary /motor_status only)
-        if rpm == 0 and self._motor_status == 0 and self._est_speed_kmh < 2.0:
-            self._est_speed_kmh = 0.0
-        elif target_v >= self._est_speed_kmh:
-            self._est_speed_kmh = min(target_v, self._est_speed_kmh + 20.0 * dt)
-        else:
-            self._est_speed_kmh = max(target_v, self._est_speed_kmh - 36.0 * dt)
+        # Prefer fresh /wheel_speed telemetry; fall back to open-loop observer when absent or stale
+        if not self.has_real_wheel_speed(now):
+            if rpm == 0 and self._motor_status == 0 and self._est_speed_kmh < 2.0:
+                self._est_speed_kmh = 0.0
+            elif target_v >= self._est_speed_kmh:
+                self._est_speed_kmh = min(target_v, self._est_speed_kmh + 20.0 * dt)
+            else:
+                self._est_speed_kmh = max(target_v, self._est_speed_kmh - 36.0 * dt)
 
         return servo, rpm
 
     @property
     def estimated_speed_kmh(self) -> float:
+        if self.has_real_wheel_speed():
+            return float(self._wheel_speed_kmh)
         return self._est_speed_kmh
 
     @property
@@ -367,11 +400,26 @@ class WebotsRos2Adapter:
     def last_rpm(self) -> int:
         return int(self._last_rpm or 0)
 
+    @staticmethod
+    def _pub_has_subscribers(pub: Any) -> bool:
+        """Return True when publisher is valid and has at least one active subscriber (if inspectable)."""
+        if pub is None:
+            return False
+        if hasattr(pub, "get_subscription_count"):
+            return int(pub.get_subscription_count()) > 0
+        return True
+
+    def has_hud_subscribers(self) -> bool:
+        return self._pub_has_subscribers(self._pub_img_hud)
+
+    def has_yellow_mask_subscribers(self) -> bool:
+        return self._pub_has_subscribers(self._pub_img_yellow)
+
     def publish_image(
         self, pub: Any, img: Optional[np.ndarray], frame_id: str = "camera_link"
     ) -> None:
         """Publish a 2D or 3D numpy image buffer to ROS 2 as sensor_msgs/Image."""
-        if pub is None or img is None or img.size == 0 or self._node is None:
+        if not self._pub_has_subscribers(pub) or img is None or img.size == 0 or self._node is None:
             return
         msg = self._msg_types["Image"]()
         msg.header.stamp = self._node.get_clock().now().to_msg()

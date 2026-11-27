@@ -106,7 +106,7 @@ class RacingController:
                             math.atan2(y16 - y10, 6.0) - math.atan2(y6 - y2, 4.0)
                         ) / 9.0
                         dy15 = 2.0 * a_m * 1.5 + b_m
-                    k_near_cap = 0.22 if lane.mode == "RIGHT_LANE" else 0.14
+                    k_near_cap = 0.28 if lane.mode == "RIGHT_LANE" else 0.14
                     k_near = float(
                         np.clip((2.0 * a_m) / ((1.0 + dy15 * dy15) ** 1.5), -k_near_cap, k_near_cap)
                     )
@@ -126,8 +126,9 @@ class RacingController:
                     k_near = float(np.clip(lane.curvature, -0.14, 0.14))
                     k_geom_abs = abs(k_near)
 
+                k_pp_cap = 0.28 if lane.mode == "RIGHT_LANE" else 0.22
                 k_pp_raw = float(
-                    np.clip((2.0 * y_t) / max(4.0, l_d * l_d + y_t * y_t), -0.22, 0.22)
+                    np.clip((2.0 * y_t) / max(4.0, l_d * l_d + y_t * y_t), -k_pp_cap, k_pp_cap)
                 )
                 k_slow_a = 0.40 if lane.mode == "RIGHT_LANE" else 0.18
                 self._k_pp_slow = k_slow_a * k_pp_raw + (1.0 - k_slow_a) * self._k_pp_slow
@@ -214,7 +215,7 @@ class RacingController:
 
         # Physics-based lateral-G corner speed limiter with bow-free geometric preview
         if lane.confidence > 0.0 and abs(behavior.target_lane_offset_m) <= 0.15:
-            k_spd_cap = 0.22 if lane.mode == "RIGHT_LANE" else 0.14
+            k_spd_cap = 0.28 if lane.mode == "RIGHT_LANE" else 0.14
             k_cand = min(k_spd_cap, k_geom_abs)
             if k_cand > self._k_spd_filt:
                 self._k_spd_filt = 0.50 * k_cand + 0.50 * self._k_spd_filt
@@ -224,9 +225,9 @@ class RacingController:
         k_eff = max(self._k_spd_filt, abs(self._k_pp_filt), 0.90 * k_steer)
         if k_eff > 0.012:
             a_lat = self.cfg.max_lateral_accel_mps2
-            if k_eff > 0.12 and a_lat > 1.25:
+            if k_eff > 0.12 and a_lat > 2.10:
                 hp_blend = min(1.0, (k_eff - 0.12) / 0.06)
-                a_lat = a_lat + (1.25 - a_lat) * hp_blend
+                a_lat = a_lat + (2.10 - a_lat) * hp_blend
             v_corner_mps = math.sqrt(a_lat / k_eff)
             curv_speed = max(
                 self.cfg.min_curve_speed_kmh,
@@ -240,11 +241,11 @@ class RacingController:
             lost_crawl_kmh = min(22.0, max(6.0, 0.35 * self.cfg.cruise_speed_kmh))
             raw_target = min(raw_target, lost_crawl_kmh)
 
-        # Fast-attack braking into turns, smooth acceleration out of turns
+        # Fast-attack braking into turns, crisp acceleration out of turns
         if raw_target < self._target_speed_ema:
-            self._target_speed_ema = 0.80 * raw_target + 0.20 * self._target_speed_ema
+            self._target_speed_ema = 0.85 * raw_target + 0.15 * self._target_speed_ema
         else:
-            self._target_speed_ema = 0.22 * raw_target + 0.78 * self._target_speed_ema
+            self._target_speed_ema = 0.35 * raw_target + 0.65 * self._target_speed_ema
         target_speed = min(behavior.speed_limit_kmh, self._target_speed_ema)
 
         speed_err = target_speed - current_speed_kmh
