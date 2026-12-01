@@ -24,6 +24,10 @@ class CityLaneDetector(FastLaneDetector):
         self._k_zebra_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
         self._k_zebra_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
         self._k_horiz11 = np.ones((1, 11), dtype=np.uint8)
+        self.last_iso_mask_raw: Optional[np.ndarray] = None
+        self.last_iso_x_m: Optional[np.ndarray] = None
+        self.last_iso_y_m: Optional[np.ndarray] = None
+        self.last_M_iso: Optional[np.ndarray] = None
 
     def _clean_iso_mask(self, iso_mask: np.ndarray) -> np.ndarray:
         """Remove zebra crossings, compact off-track logos, and tiny speckles on 0.10m/px grid."""
@@ -197,6 +201,12 @@ class CityLaneDetector(FastLaneDetector):
         _M_iso, fov_side_iso, fov_bot_iso, th, t_bin, n_bins = self._fast_iso_cache
         W_lane = self.cfg.lane_width_m
         W_road = 2.0 * W_lane
+
+        # Snapshot raw BEV mask & metric grids before _clean_iso_mask erases zebra crossings
+        self.last_iso_mask_raw = iso_mask.copy()
+        self.last_iso_x_m = x_m
+        self.last_iso_y_m = y_m
+        self.last_M_iso = _M_iso
 
         all_iso_u8 = self._clean_iso_mask(iso_mask)
 

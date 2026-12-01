@@ -31,10 +31,16 @@ SRC_DIR = os.path.join(PROJECT_ROOT, "src")
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from avis_city import CityConfig, CityLaneDetector
+from avis_city import (
+    CityConfig,
+    CityLaneDetector,
+    CrosswalkDetector,
+    CrosswalkStopController,
+)
 from avis_racing import (
     BehaviorPlanner,
     BehaviorState,
+    ControlOutput,
     ObstacleFusionEngine,
     RacingController,
     RacingHUD,
@@ -76,6 +82,12 @@ def _create_extern_world(src_world: str, dst_world: str, use_apriltag: bool = Fa
     with open(src_world, "r", encoding="utf-8") as fh:
         content = fh.read()
     updated = content.replace('controller "my_driver"', 'controller "<extern>"')
+    if 'name "vehicle"' not in updated:
+        updated = updated.replace(
+            '  controller "<extern>"',
+            '  name "vehicle"\n  controller "<extern>"',
+            1,
+        )
     if use_apriltag:
         updated = updated.replace("textures/signs/", "textures/apriltags/")
     with open(dst_world, "w", encoding="utf-8") as fh:
@@ -166,6 +178,17 @@ def main() -> None:
     parser.add_argument("--no-hud", action="store_true", help="Disable OpenCV HUD window")
     parser.add_argument("--use-yolo", action="store_true", help="Enable YOLO camera fusion")
     parser.add_argument(
+        "--no-crosswalk-stop",
+        action="store_true",
+        help="Disable crosswalk detection and 3s stop-line pause",
+    )
+    parser.add_argument(
+        "--crosswalk-yolo-model",
+        type=str,
+        default="",
+        help="Optional YOLO weights (.pt/.onnx) containing a crosswalk/zebra class",
+    )
+    parser.add_argument(
         "--duration",
         type=float,
         default=0.0,
@@ -225,7 +248,12 @@ def main() -> None:
         cruise_speed_kmh=args.max_speed,
         use_yolo=args.use_yolo,
     )
+    cfg.enable_crosswalk_stop = not bool(args.no_crosswalk_stop)
+    if args.crosswalk_yolo_model:
+        cfg.crosswalk_yolo_model_path = args.crosswalk_yolo_model
     lane_detector = CityLaneDetector(cfg)
+    crosswalk_detector = CrosswalkDetector(cfg)
+    crosswalk_ctrl = CrosswalkStopController(cfg)
     fusion_engine = ObstacleFusionEngine(cfg)
     planner = BehaviorPlanner(cfg)
     controller = RacingController(cfg)
@@ -367,6 +395,14 @@ def main() -> None:
                 frame.image_bgr,
                 allow_left_of_yellow=(planner.state == BehaviorState.LANE_CHANGE_LEFT),
             )
+            cw_det = crosswalk_detector.detect(
+                frame.image_bgr,
+                lane_detector.last_iso_mask_raw,
+                lane_detector.last_iso_x_m,
+                lane_detector.last_iso_y_m,
+                lane_detector.last_M_iso,
+            )
+            cw_status = crosswalk_ctrl.update(cw_det, current_speed_kmh=frame.speed_kmh, dt=dt)
             fusion_res = fusion_engine.update(
                 lidar_data=frame.lidar,
                 lane_res=lane_res,
@@ -383,7 +419,18 @@ def main() -> None:
             if beh_cmd.lane_change_completed:
                 lane_detector.reset()
 
+            if cw_status.speed_cap_kmh is not None and not cw_status.must_stop:
+                beh_cmd.speed_limit_kmh = min(beh_cmd.speed_limit_kmh, cw_status.speed_cap_kmh)
+
             ctrl_out = controller.compute(lane_res, beh_cmd, frame.speed_kmh, dt=dt)
+            if cw_status.must_stop:
+                ctrl_out = ControlOutput(
+                    steering_rad=ctrl_out.steering_rad,
+                    steering_cmd=ctrl_out.steering_cmd,
+                    target_speed_kmh=0.0,
+                    throttle=0.0,
+                    brake=1.0,
+                )
             servo, rpm = adapter.apply_control(ctrl_out, behavior_state=beh_cmd.state)
 
             vis = None
@@ -400,6 +447,7 @@ def main() -> None:
                     frame.speed_kmh,
                     ipm_inv=lane_detector.ipm_inverse_matrix,
                 )
+                crosswalk_ctrl.draw_hud_overlay(vis, cw_status)
 
             edge_img = getattr(lane_detector, "last_raw_mask", None)
             yellow_img = getattr(lane_detector, "last_yellow_mask", None)
@@ -433,6 +481,7 @@ def main() -> None:
                 print(
                     f"[CITY] step={step:04d} mode={lane_res.mode:10s} "
                     f"lat={lane_res.lat_err_m:+.2f}m curv={lane_res.curvature:+.4f} "
+                    f"cw={cw_status.state.value}({cw_status.distance_bumper_m:.2f}m) "
                     f"steer={ctrl_out.steering_rad:+.3f}rad servo={servo:+2d} "
                     f"rpm={rpm:3d} spd={frame.speed_kmh:4.1f}km/h proc={lane_res.processing_ms:.1f}ms"
                 )

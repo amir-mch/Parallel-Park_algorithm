@@ -11,6 +11,18 @@ class CityConfig(RacingConfig):
 
     city_mode: bool = True
 
+    # Crosswalk detection & 5-10 cm precision stop parameters
+    enable_crosswalk_stop: bool = True
+    front_bumper_x_m: float = 3.01
+    crosswalk_target_gap_m: float = 0.075
+    crosswalk_brake_lead_m: float = 0.25
+    crosswalk_approach_dist_m: float = 10.0
+    crosswalk_blind_lock_m: float = 2.20
+    crosswalk_creep_speed_kmh: float = 6.0
+    crosswalk_stop_duration_s: float = 3.0
+    crosswalk_cooldown_m: float = 9.0
+    crosswalk_yolo_model_path: str = ""
+
     @classmethod
     def for_webots_city(
         cls, cruise_speed_kmh: float = 22.0, use_yolo: bool = False
