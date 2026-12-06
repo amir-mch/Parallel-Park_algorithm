@@ -30,7 +30,10 @@ class RacingController:
         self._k_pp_filt: float = 0.0
         self._k_pp_slow: float = 0.0
         self._k_spd_filt: float = 0.0
+        self._k_cand_hist: list = []
         self._target_speed_ema: float = float(self.cfg.cruise_speed_kmh)
+        self._last_throttle: float = 0.0
+        self._last_brake: float = 0.0
         self._last_time: float = time.monotonic()
 
     def compute(
@@ -55,6 +58,7 @@ class RacingController:
             self._k_pp_filt *= 0.85
             self._k_pp_slow *= 0.85
             self._k_spd_filt *= 0.85
+            self._k_cand_hist.clear()
             steer_rad = self._ema_steer_rad
         else:
             in_lc = abs(behavior.target_lane_offset_m) > 0.15
@@ -98,13 +102,13 @@ class RacingController:
                         ) / 6.0
                         dy15 = 2.0 * a_m * x0 + b_m
                     else:
-                        y2, y6, y10, y16 = (
+                        y2, y5, y8, y11 = (
                             float(a_m * (x ** 2) + b_m * x + c_m)
-                            for x in (2.0, 6.0, 10.0, 16.0)
+                            for x in (2.0, 5.0, 8.0, 11.0)
                         )
                         k_turn = abs(
-                            math.atan2(y16 - y10, 6.0) - math.atan2(y6 - y2, 4.0)
-                        ) / 9.0
+                            math.atan2(y11 - y8, 3.0) - math.atan2(y5 - y2, 3.0)
+                        ) / 6.0
                         dy15 = 2.0 * a_m * 1.5 + b_m
                     k_near_cap = 0.28 if lane.mode == "RIGHT_LANE" else 0.14
                     k_near = float(
@@ -140,6 +144,10 @@ class RacingController:
                         (abs(e_near) - self.cfg.soft_zone_lat_err_m) / 0.40,
                     ),
                 )
+                curv_blend = min(
+                    1.0, max(0.0, (abs(self._k_pp_slow) - 0.030) / 0.040)
+                )
+                ctrl_blend = curv_blend if lane.mode == "RIGHT_LANE" else blend
                 k_alpha = (
                     self.cfg.pp_k_alpha_straight
                     + (self.cfg.pp_k_alpha_curve - self.cfg.pp_k_alpha_straight) * blend
@@ -159,10 +167,17 @@ class RacingController:
                 d_psi = (yaw_rate_pred - v_mps * k_ref) * tau_s
                 e_pred = e_near - 0.5 * v_mps * d_psi * tau_s
 
+                pp_gain_straight = min(1.0, self.cfg.pp_gain)
+                pp_gain_eff = pp_gain_straight + (self.cfg.pp_gain - pp_gain_straight) * ctrl_blend
                 pp_steer = math.atan(
-                    self.cfg.pp_gain * self.cfg.wheelbase_m * self._k_pp_filt
+                    pp_gain_eff * self.cfg.wheelbase_m * self._k_pp_filt
                 )
-                smith_damp = -self.cfg.pp_smith_gain * d_psi
+                smith_gain_eff = (
+                    self.cfg.pp_smith_gain * (1.0 - 0.75 * ctrl_blend)
+                    if lane.mode == "RIGHT_LANE"
+                    else self.cfg.pp_smith_gain
+                )
+                smith_damp = -smith_gain_eff * d_psi
                 prog = 0.45 + 0.55 * min(
                     1.0, abs(e_pred) / max(0.05, self.cfg.soft_zone_lat_err_m)
                 )
@@ -180,12 +195,12 @@ class RacingController:
                 alpha = (
                     self.cfg.steer_ema_alpha
                     + (self.cfg.curve_steer_ema_alpha - self.cfg.steer_ema_alpha)
-                    * blend
+                    * ctrl_blend
                 )
                 rate_limit = (
                     self.cfg.max_steer_rate_rad_s
                     + (self.cfg.curve_steer_rate_rad_s - self.cfg.max_steer_rate_rad_s)
-                    * blend
+                    * ctrl_blend
                 )
 
             self._ema_steer_rad = alpha * raw_steer + (1.0 - alpha) * self._ema_steer_rad
@@ -205,6 +220,8 @@ class RacingController:
 
         # 2. Longitudinal Speed & Emergency Brake Control
         if behavior.emergency_brake:
+            self._last_throttle = 0.0
+            self._last_brake = 1.0
             return ControlOutput(
                 steering_rad=steer_rad,
                 steering_cmd=steer_cmd,
@@ -217,17 +234,22 @@ class RacingController:
         if lane.confidence > 0.0 and abs(behavior.target_lane_offset_m) <= 0.15:
             k_spd_cap = 0.28 if lane.mode == "RIGHT_LANE" else 0.14
             k_cand = min(k_spd_cap, k_geom_abs)
-            if k_cand > self._k_spd_filt:
-                self._k_spd_filt = 0.50 * k_cand + 0.50 * self._k_spd_filt
+            self._k_cand_hist.append(k_cand)
+            if len(self._k_cand_hist) > 3:
+                self._k_cand_hist.pop(0)
+            k_med = sorted(self._k_cand_hist)[len(self._k_cand_hist) // 2]
+            k_use_spd = max(k_med, k_cand) if k_cand >= 0.14 else k_med
+            if k_use_spd > self._k_spd_filt:
+                self._k_spd_filt = 0.50 * k_use_spd + 0.50 * self._k_spd_filt
             else:
-                self._k_spd_filt = 0.20 * k_cand + 0.80 * self._k_spd_filt
+                self._k_spd_filt = 0.48 * k_use_spd + 0.52 * self._k_spd_filt
         k_steer = abs(math.tan(steer_rad)) / max(1.0, self.cfg.wheelbase_m)
         k_eff = max(self._k_spd_filt, abs(self._k_pp_filt), 0.90 * k_steer)
         if k_eff > 0.012:
             a_lat = self.cfg.max_lateral_accel_mps2
-            if k_eff > 0.12 and a_lat > 2.10:
-                hp_blend = min(1.0, (k_eff - 0.12) / 0.06)
-                a_lat = a_lat + (2.10 - a_lat) * hp_blend
+            if k_eff > 0.155 and a_lat > 3.10:
+                hp_blend = min(1.0, (k_eff - 0.155) / 0.075)
+                a_lat = a_lat + (3.10 - a_lat) * hp_blend
             v_corner_mps = math.sqrt(a_lat / k_eff)
             curv_speed = max(
                 self.cfg.min_curve_speed_kmh,
@@ -241,20 +263,32 @@ class RacingController:
             lost_crawl_kmh = min(22.0, max(6.0, 0.35 * self.cfg.cruise_speed_kmh))
             raw_target = min(raw_target, lost_crawl_kmh)
 
-        # Fast-attack braking into turns, crisp acceleration out of turns
+        # Smooth ramp on target speed to prevent abrupt gas/brake jolts
         if raw_target < self._target_speed_ema:
-            self._target_speed_ema = 0.85 * raw_target + 0.15 * self._target_speed_ema
+            self._target_speed_ema = 0.55 * raw_target + 0.45 * self._target_speed_ema
         else:
             self._target_speed_ema = 0.35 * raw_target + 0.65 * self._target_speed_ema
         target_speed = min(behavior.speed_limit_kmh, self._target_speed_ema)
 
         speed_err = target_speed - current_speed_kmh
-        if speed_err >= -2.0:
-            throttle = float(np.clip(0.35 + 0.03 * speed_err, 0.15, 1.0))
-            brake = 0.0
+        if speed_err >= -0.4:
+            raw_throttle = float(np.clip(0.32 + 0.03 * speed_err, 0.12, 1.0))
+            raw_brake = 0.0
+        elif speed_err >= -1.8:
+            raw_throttle = 0.0
+            raw_brake = 0.0
         else:
+            raw_throttle = 0.0
+            raw_brake = float(np.clip(-0.065 * (speed_err + 1.0), 0.0, 0.85))
+
+        throttle = 0.45 * raw_throttle + 0.55 * self._last_throttle
+        brake = 0.45 * raw_brake + 0.55 * self._last_brake
+        if throttle < 0.01:
             throttle = 0.0
-            brake = float(np.clip(-0.07 * speed_err, 0.0, 0.88))
+        if brake < 0.01:
+            brake = 0.0
+        self._last_throttle = throttle
+        self._last_brake = brake
 
         return ControlOutput(
             steering_rad=steer_rad,
@@ -271,4 +305,6 @@ class RacingController:
         self._k_pp_slow = 0.0
         self._k_spd_filt = 0.0
         self._target_speed_ema = float(self.cfg.cruise_speed_kmh)
+        self._last_throttle = 0.0
+        self._last_brake = 0.0
         self._last_time = time.monotonic()

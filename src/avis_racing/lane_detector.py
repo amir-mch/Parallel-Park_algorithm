@@ -76,6 +76,7 @@ class FastLaneDetector:
         self._lat_err_ema: float = 0.0
         self._hp_approach_frames: int = 0
         self._in_apex_latch: bool = False
+        self._rwb_blend: float = 0.0
         self._rl_mask_ema: Optional[np.ndarray] = None
         self._med_w_ema: Optional[float] = None
         self._hud_pts_ema: Optional[np.ndarray] = None
@@ -1009,6 +1010,7 @@ class FastLaneDetector:
         k_geom: float = 0.0,
         dth_signed: float = 0.0,
         e_true: Optional[float] = None,
+        compute_vis: bool = True,
     ) -> LaneDetectionResult:
         """Build metric arc result and anti-aliased sub-pixel 2D BEV HUD mask/centerline."""
         s_fit = np.linspace(0.0, 10.0, 24)
@@ -1046,153 +1048,154 @@ class FastLaneDetector:
         lane_mask_bev: Optional[np.ndarray] = None
         lane_center_bev: Optional[np.ndarray] = None
 
-        p_filt: Optional[np.ndarray] = None
-        hud_decay = 1.0
-        if q_draw_m is not None and len(q_draw_m) >= 2:
-            p_raw = np.asarray(q_draw_m, dtype=np.float32)
-            seg_r = np.hypot(np.diff(p_raw[:, 0]), np.diff(p_raw[:, 1]))
-            l_raw = float(np.sum(seg_r))
-            step_nom = max(0.25, l_raw / max(1, len(p_raw) - 1))
-            if self._hud_pts_ema is not None and len(self._hud_pts_ema) >= 2:
-                prev = self._hud_pts_ema
-                a_len = 0.35 if l_raw >= self._hud_len_ema else 0.65
-                self._hud_len_ema = a_len * l_raw + (1.0 - a_len) * self._hud_len_ema
-                k_target = max(2, min(len(p_raw), int(round(self._hud_len_ema / step_nom)) + 1))
-                p_filt = p_raw[:k_target].copy()
-                m_ov = min(k_target, len(prev))
-                if m_ov >= 1:
-                    e_k = np.hypot(p_filt[:m_ov, 0] - prev[:m_ov, 0], p_filt[:m_ov, 1] - prev[:m_ov, 1])
-                    a_innov = np.clip(0.18 + (0.55 - 0.18) * ((e_k - 0.08) / 0.30), 0.18, 0.55)
-                    a_curv = float(np.clip(abs(k_use) / 0.35, 0.18, 0.42))
-                    a_k = np.maximum(a_innov, a_curv).astype(np.float32)
-                    p_filt[:m_ov] = a_k[:, None] * p_filt[:m_ov] + (1.0 - a_k[:, None]) * prev[:m_ov]
-                if len(p_filt) >= 5:
-                    # 1-pass interior spatial smoothing for kink-free HUD curve & ribbon edges
-                    p_sm = p_filt.copy()
-                    p_sm[1:-1] = 0.20 * p_filt[:-2] + 0.60 * p_filt[1:-1] + 0.20 * p_filt[2:]
-                    p_filt = p_sm
+        if compute_vis:
+            p_filt: Optional[np.ndarray] = None
+            hud_decay = 1.0
+            if q_draw_m is not None and len(q_draw_m) >= 2:
+                p_raw = np.asarray(q_draw_m, dtype=np.float32)
+                seg_r = np.hypot(np.diff(p_raw[:, 0]), np.diff(p_raw[:, 1]))
+                l_raw = float(np.sum(seg_r))
+                step_nom = max(0.25, l_raw / max(1, len(p_raw) - 1))
+                if self._hud_pts_ema is not None and len(self._hud_pts_ema) >= 2:
+                    prev = self._hud_pts_ema
+                    a_len = 0.35 if l_raw >= self._hud_len_ema else 0.65
+                    self._hud_len_ema = a_len * l_raw + (1.0 - a_len) * self._hud_len_ema
+                    k_target = max(2, min(len(p_raw), int(round(self._hud_len_ema / step_nom)) + 1))
+                    p_filt = p_raw[:k_target].copy()
+                    m_ov = min(k_target, len(prev))
+                    if m_ov >= 1:
+                        e_k = np.hypot(p_filt[:m_ov, 0] - prev[:m_ov, 0], p_filt[:m_ov, 1] - prev[:m_ov, 1])
+                        a_innov = np.clip(0.18 + (0.55 - 0.18) * ((e_k - 0.08) / 0.30), 0.18, 0.55)
+                        a_curv = float(np.clip(abs(k_use) / 0.35, 0.18, 0.42))
+                        a_k = np.maximum(a_innov, a_curv).astype(np.float32)
+                        p_filt[:m_ov] = a_k[:, None] * p_filt[:m_ov] + (1.0 - a_k[:, None]) * prev[:m_ov]
+                    if len(p_filt) >= 5:
+                        # 1-pass interior spatial smoothing for kink-free HUD curve & ribbon edges
+                        p_sm = p_filt.copy()
+                        p_sm[1:-1] = 0.20 * p_filt[:-2] + 0.60 * p_filt[1:-1] + 0.20 * p_filt[2:]
+                        p_filt = p_sm
+                else:
+                    p_filt = p_raw.copy()
+                    self._hud_len_ema = l_raw
+                self._hud_pts_ema = p_filt.copy()
+                self._hud_coast_frames = 0
+            elif self._hud_pts_ema is not None and self._hud_coast_frames < 3:
+                self._hud_coast_frames += 1
+                p_filt = self._hud_pts_ema
+                hud_decay = 0.75 ** self._hud_coast_frames
             else:
-                p_filt = p_raw.copy()
-                self._hud_len_ema = l_raw
-            self._hud_pts_ema = p_filt.copy()
-            self._hud_coast_frames = 0
-        elif self._hud_pts_ema is not None and self._hud_coast_frames < 3:
-            self._hud_coast_frames += 1
-            p_filt = self._hud_pts_ema
-            hud_decay = 0.75 ** self._hud_coast_frames
-        else:
-            self._hud_pts_ema = None
-            self._hud_len_ema = 0.0
-            self._hud_coast_frames = 0
+                self._hud_pts_ema = None
+                self._hud_len_ema = 0.0
+                self._hud_coast_frames = 0
 
-        if p_filt is not None and len(p_filt) >= 2 and (
-            corridor is not None or self._corridor_cache is not None
-        ):
-            if corridor is not None:
-                iso_h, iso_w = corridor.shape[:2]
-            else:
-                iso_w, iso_h = self._corridor_cache[4], self._corridor_cache[5]
-            x_off = float(self.cfg.bev_x_offset_m)
-            p_rib = p_filt
-            if float(p_rib[0, 0]) > x_off + 0.15:
-                dx0 = float(p_rib[1, 0] - p_rib[0, 0])
-                dy0 = float(p_rib[1, 1] - p_rib[0, 1])
-                if dx0 > 0.08:
-                    y_bot = float(p_rib[0, 1]) - (float(p_rib[0, 0]) - x_off) * (dy0 / dx0)
-                    p_rib = np.vstack([np.array([[x_off, y_bot]], dtype=np.float32), p_rib])
-            dp = np.gradient(p_rib, axis=0)
-            norms = np.maximum(1e-4, np.hypot(dp[:, 0], dp[:, 1]))
-            nx = -dp[:, 1] / norms
-            ny = dp[:, 0] / norms
-            left_w = 0.37 * float(self.cfg.lane_width_m)
-            right_w = 0.43 * float(self.cfg.lane_width_m)
-            pts_l = p_rib + left_w * np.column_stack([nx, ny])
-            pts_r = p_rib - right_w * np.column_stack([nx, ny])
-            sx_iso = float(iso_w - 1) / float(self.cfg.bev_meters_x)
-            sy_iso = float(iso_h - 1) / float(self.cfg.bev_meters_y)
-
-            def _to_iso_px(pts_m: np.ndarray) -> np.ndarray:
-                col = 0.5 * float(iso_w - 1) - pts_m[:, 1] * sx_iso
-                row = float(iso_h - 1) - (pts_m[:, 0] - x_off) * sy_iso
-                return np.column_stack([col, row])
-
-            poly_iso = np.vstack([_to_iso_px(pts_l), _to_iso_px(pts_r)[::-1]])
-            mask_iso = np.zeros((iso_h, iso_w), dtype=np.float32)
-            cv2.fillPoly(mask_iso, [np.rint(poly_iso).astype(np.int32)], 1.0)
-            if corridor is not None:
-                mask_iso *= corridor.astype(np.float32)
-            if s_lat is not None:
-                s_bound = (
-                    np.clip((s_lat - (lane_shift + 0.14)) / 0.16, 0.0, 1.0)
-                    * np.clip(((s_hi - 0.16) - s_lat) / 0.16, 0.0, 1.0)
-                )
-                mask_iso *= s_bound
-            mask_iso[:4, :] = 0.0
-            mask_iso = cv2.GaussianBlur(mask_iso, (3, 3), 0) * np.float32(hud_decay)
-            if self._rl_mask_ema is None or self._rl_mask_ema.shape != mask_iso.shape:
-                self._rl_mask_ema = mask_iso.copy()
-            else:
-                # Temporal EMA suppresses corner mask jitter while staying clipped inside corridor
-                a_hud = 0.48
-                blended = a_hud * mask_iso + (1.0 - a_hud) * self._rl_mask_ema
+            if p_filt is not None and len(p_filt) >= 2 and (
+                corridor is not None or self._corridor_cache is not None
+            ):
                 if corridor is not None:
-                    blended *= corridor.astype(np.float32)
-                if s_lat is not None:
-                    blended *= s_bound
-                self._rl_mask_ema = blended
-            mask_u8_iso = np.clip(self._rl_mask_ema * 255.0, 0.0, 255.0).astype(np.uint8)
-            lane_mask_bev = cv2.resize(
-                mask_u8_iso,
-                (self.cfg.bev_width, self.cfg.bev_height),
-                interpolation=cv2.INTER_LINEAR,
-            )
-        elif (
-            rl_u8 is not None
-            and s_lat is not None
-            and corridor is not None
-            and np.any(rl_u8)
-        ):
-            rl_gate = cv2.dilate(rl_u8, self._k_geo5) > 0
-            corr_f = corridor.astype(np.float32)
-            mask_iso = (
-                np.clip((s_lat - (lane_shift + 0.05)) / 0.22, 0.0, 1.0)
-                * np.clip((s_hi - s_lat) / 0.22, 0.0, 1.0)
-                * corr_f
-                * rl_gate.astype(np.float32)
-            )
-            mask_iso = cv2.GaussianBlur(mask_iso, (5, 5), 0)
-            a_m_ema = 0.85 if abs(k_use) > 0.08 else 0.65
-            if self._rl_mask_ema is None or self._rl_mask_ema.shape != mask_iso.shape:
-                self._rl_mask_ema = mask_iso.copy()
-            else:
-                self._rl_mask_ema = (
-                    a_m_ema * mask_iso + (1.0 - a_m_ema) * self._rl_mask_ema
-                ) * corr_f
-            mask_u8_iso = np.clip(self._rl_mask_ema * 255.0, 0.0, 255.0).astype(np.uint8)
-            lane_mask_bev = cv2.resize(
-                mask_u8_iso,
-                (self.cfg.bev_width, self.cfg.bev_height),
-                interpolation=cv2.INTER_LINEAR,
-            )
-        else:
-            self._rl_mask_ema = None
+                    iso_h, iso_w = corridor.shape[:2]
+                else:
+                    iso_w, iso_h = self._corridor_cache[4], self._corridor_cache[5]
+                x_off = float(self.cfg.bev_x_offset_m)
+                p_rib = p_filt
+                if float(p_rib[0, 0]) > x_off + 0.15:
+                    dx0 = float(p_rib[1, 0] - p_rib[0, 0])
+                    dy0 = float(p_rib[1, 1] - p_rib[0, 1])
+                    if dx0 > 0.08:
+                        y_bot = float(p_rib[0, 1]) - (float(p_rib[0, 0]) - x_off) * (dy0 / dx0)
+                        p_rib = np.vstack([np.array([[x_off, y_bot]], dtype=np.float32), p_rib])
+                dp = np.gradient(p_rib, axis=0)
+                norms = np.maximum(1e-4, np.hypot(dp[:, 0], dp[:, 1]))
+                nx = -dp[:, 1] / norms
+                ny = dp[:, 0] / norms
+                left_w = 0.37 * float(self.cfg.lane_width_m)
+                right_w = 0.43 * float(self.cfg.lane_width_m)
+                pts_l = p_rib + left_w * np.column_stack([nx, ny])
+                pts_r = p_rib - right_w * np.column_stack([nx, ny])
+                sx_iso = float(iso_w - 1) / float(self.cfg.bev_meters_x)
+                sy_iso = float(iso_h - 1) / float(self.cfg.bev_meters_y)
 
-        if p_filt is not None and len(p_filt) >= 2:
-            q_vis = p_filt[p_filt[:, 0] >= float(self.cfg.bev_x_offset_m) + 0.1]
-            if len(q_vis) >= 2:
-                q_bx = np.clip(
-                    0.5 * (self.cfg.bev_width - 1.0)
-                    - (q_vis[:, 1] / self.cfg.meters_per_pixel_x),
-                    0.0,
-                    self.cfg.bev_width - 1.0,
+                def _to_iso_px(pts_m: np.ndarray) -> np.ndarray:
+                    col = 0.5 * float(iso_w - 1) - pts_m[:, 1] * sx_iso
+                    row = float(iso_h - 1) - (pts_m[:, 0] - x_off) * sy_iso
+                    return np.column_stack([col, row])
+
+                poly_iso = np.vstack([_to_iso_px(pts_l), _to_iso_px(pts_r)[::-1]])
+                mask_iso = np.zeros((iso_h, iso_w), dtype=np.float32)
+                cv2.fillPoly(mask_iso, [np.rint(poly_iso).astype(np.int32)], 1.0)
+                if corridor is not None:
+                    mask_iso *= corridor.astype(np.float32)
+                if s_lat is not None:
+                    s_bound = (
+                        np.clip((s_lat - (lane_shift + 0.14)) / 0.16, 0.0, 1.0)
+                        * np.clip(((s_hi - 0.16) - s_lat) / 0.16, 0.0, 1.0)
+                    )
+                    mask_iso *= s_bound
+                mask_iso[:4, :] = 0.0
+                mask_iso = cv2.GaussianBlur(mask_iso, (3, 3), 0) * np.float32(hud_decay)
+                if self._rl_mask_ema is None or self._rl_mask_ema.shape != mask_iso.shape:
+                    self._rl_mask_ema = mask_iso.copy()
+                else:
+                    # Temporal EMA suppresses corner mask jitter while staying clipped inside corridor
+                    a_hud = 0.48
+                    blended = a_hud * mask_iso + (1.0 - a_hud) * self._rl_mask_ema
+                    if corridor is not None:
+                        blended *= corridor.astype(np.float32)
+                    if s_lat is not None:
+                        blended *= s_bound
+                    self._rl_mask_ema = blended
+                mask_u8_iso = np.clip(self._rl_mask_ema * 255.0, 0.0, 255.0).astype(np.uint8)
+                lane_mask_bev = cv2.resize(
+                    mask_u8_iso,
+                    (self.cfg.bev_width, self.cfg.bev_height),
+                    interpolation=cv2.INTER_LINEAR,
                 )
-                q_by = np.clip(
-                    (self.cfg.bev_height - 1.0)
-                    - ((q_vis[:, 0] - float(self.cfg.bev_x_offset_m)) / self.cfg.meters_per_pixel_y),
-                    1.0,
-                    self.cfg.bev_height - 1.0,
+            elif (
+                rl_u8 is not None
+                and s_lat is not None
+                and corridor is not None
+                and np.any(rl_u8)
+            ):
+                rl_gate = cv2.dilate(rl_u8, self._k_geo5) > 0
+                corr_f = corridor.astype(np.float32)
+                mask_iso = (
+                    np.clip((s_lat - (lane_shift + 0.05)) / 0.22, 0.0, 1.0)
+                    * np.clip((s_hi - s_lat) / 0.22, 0.0, 1.0)
+                    * corr_f
+                    * rl_gate.astype(np.float32)
                 )
-                lane_center_bev = np.column_stack([q_bx, q_by]).astype(np.float32)
+                mask_iso = cv2.GaussianBlur(mask_iso, (5, 5), 0)
+                a_m_ema = 0.85 if abs(k_use) > 0.08 else 0.65
+                if self._rl_mask_ema is None or self._rl_mask_ema.shape != mask_iso.shape:
+                    self._rl_mask_ema = mask_iso.copy()
+                else:
+                    self._rl_mask_ema = (
+                        a_m_ema * mask_iso + (1.0 - a_m_ema) * self._rl_mask_ema
+                    ) * corr_f
+                mask_u8_iso = np.clip(self._rl_mask_ema * 255.0, 0.0, 255.0).astype(np.uint8)
+                lane_mask_bev = cv2.resize(
+                    mask_u8_iso,
+                    (self.cfg.bev_width, self.cfg.bev_height),
+                    interpolation=cv2.INTER_LINEAR,
+                )
+            else:
+                self._rl_mask_ema = None
+
+            if p_filt is not None and len(p_filt) >= 2:
+                q_vis = p_filt[p_filt[:, 0] >= float(self.cfg.bev_x_offset_m) + 0.1]
+                if len(q_vis) >= 2:
+                    q_bx = np.clip(
+                        0.5 * (self.cfg.bev_width - 1.0)
+                        - (q_vis[:, 1] / self.cfg.meters_per_pixel_x),
+                        0.0,
+                        self.cfg.bev_width - 1.0,
+                    )
+                    q_by = np.clip(
+                        (self.cfg.bev_height - 1.0)
+                        - ((q_vis[:, 0] - float(self.cfg.bev_x_offset_m)) / self.cfg.meters_per_pixel_y),
+                        1.0,
+                        self.cfg.bev_height - 1.0,
+                    )
+                    lane_center_bev = np.column_stack([q_bx, q_by]).astype(np.float32)
 
         return LaneDetectionResult(
             confidence=0.90,
@@ -1203,7 +1206,7 @@ class FastLaneDetector:
             left_poly_px=None,
             right_poly_px=None,
             center_poly_px=None,
-            bev_mask=bev_mask,
+            bev_mask=(bev_mask if compute_vis else None),
             processing_ms=(time.perf_counter() - t0) * 1000.0,
             mode="RIGHT_LANE",
             center_poly_m=poly_m,
@@ -1226,6 +1229,7 @@ class FastLaneDetector:
         self._lat_err_ema = 0.0
         self._hp_approach_frames = 0
         self._in_apex_latch = False
+        self._rwb_blend = 0.0
         return LaneDetectionResult(
             confidence=0.0,
             lat_err_m=0.0,
@@ -1251,6 +1255,7 @@ class FastLaneDetector:
         img_h: int,
         img_w: int,
         t0: float,
+        compute_vis: bool = True,
     ) -> LaneDetectionResult:
         """Single-frame 2D geodesic right-lane extractor for curved circuits & hairpins."""
         if dark_frac < self.cfg.min_road_dark_frac:
@@ -1349,6 +1354,7 @@ class FastLaneDetector:
                 yp=turn_sign * 3.0,
                 xp=5.0,
                 e_true=self._lat_err_ema,
+                compute_vis=compute_vis,
             )
 
         if main_lbl == 0:
@@ -1367,13 +1373,16 @@ class FastLaneDetector:
         geo[cur_u8 > 0] = 0
         gs = 0
         corr_bool = corridor > 0
+        unvisited = (corridor & (1 - cur_u8)).astype(np.uint8)
+        buf_dil = np.empty_like(cur_u8)
         while True:
-            nxt = (cv2.dilate(cur_u8, self._k_geo7) > 0) & corr_bool & (geo < 0)
-            if not np.any(nxt):
+            cv2.dilate(cur_u8, self._k_geo7, dst=buf_dil)
+            cv2.bitwise_and(buf_dil, unvisited, dst=cur_u8)
+            if cv2.countNonZero(cur_u8) == 0:
                 break
             gs += 1
-            geo[nxt] = gs
-            cur_u8 = nxt.astype(np.uint8)
+            geo[cur_u8 > 0] = gs
+            cv2.subtract(unvisited, cur_u8, dst=unvisited)
         if gs == 0:
             return _wall_tangent_fallback()
 
@@ -1492,13 +1501,16 @@ class FastLaneDetector:
             rl_geo = np.full((iso_h, iso_w), -1, dtype=np.int32)
             cur_u8 = (rl_bool & (geo <= g_min + 2)).astype(np.uint8)
             rl_geo[cur_u8 > 0] = 0
+            unvisited_rl = (rl_u8 & (1 - cur_u8)).astype(np.uint8)
+            buf_dil_rl = np.empty_like(cur_u8)
             while True:
-                nxt = (cv2.dilate(cur_u8, self._k_geo7) > 0) & rl_bool & (rl_geo < 0)
-                if not np.any(nxt):
+                cv2.dilate(cur_u8, self._k_geo7, dst=buf_dil_rl)
+                cv2.bitwise_and(buf_dil_rl, unvisited_rl, dst=cur_u8)
+                if cv2.countNonZero(cur_u8) == 0:
                     break
                 ks += 1
-                rl_geo[nxt] = ks
-                cur_u8 = nxt.astype(np.uint8)
+                rl_geo[cur_u8 > 0] = ks
+                cv2.subtract(unvisited_rl, cur_u8, dst=unvisited_rl)
 
         def _trace_centerline(target_s: float, use_full_corr: bool = False) -> list:
             g_map = geo if use_full_corr else rl_geo
@@ -1573,7 +1585,7 @@ class FastLaneDetector:
             elif ri < iso_h - 4:
                 break
 
-        base_s = 0.56 * W_lane + float(target_lane_offset_m)
+        base_s = 0.50 * W_lane + float(target_lane_offset_m)
         Q_vis_pts = _trace_centerline(base_s)
         dth_signed = 0.0
         k_geom = 0.0
@@ -1629,7 +1641,7 @@ class FastLaneDetector:
             -self._corridor_k_ema,
             k_geom if dth_signed < -0.15 else 0.0,
         )
-        offtrack_comp = min(0.38, 1.8 * k_right)
+        offtrack_comp = min(0.10, 0.5 * k_right)
         effective_s = base_s + offtrack_comp
         Q_pts = _trace_centerline(effective_s) if offtrack_comp > 0.05 else Q_vis_pts
         if len(Q_pts) < 3:
@@ -1721,10 +1733,11 @@ class FastLaneDetector:
         xp, yp = float(Q[idx_pp, 0]), float(Q[idx_pp, 1])
         k_pp = float(np.clip((2.0 * yp) / max(4.0, xp * xp + yp * yp), -0.28, 0.28))
 
-        # Do not cut inward before reaching a tight hairpin tangent point while the straight
-        # inner white curb is still right next to the front bumper.
-        if right_wall_blocking and k_geom > 0.10 and k_pp < -0.020:
-            k_pp = -0.020
+        # Smoothly release inner-curb turn-in guard over ~3 frames so hairpin turn-in never snaps
+        rwb_tgt = 1.0 if right_wall_blocking else 0.0
+        self._rwb_blend = 0.65 * rwb_tgt + 0.35 * self._rwb_blend
+        if self._rwb_blend > 0.05 and k_geom > 0.10 and k_pp < -0.020:
+            k_pp = self._rwb_blend * (-0.020) + (1.0 - self._rwb_blend) * k_pp
 
         # Proactive curve-entry Pure Pursuit: only look past ld_tgt once inner right curb clears
         # so the vehicle never cuts across the inner white border before reaching the tangent point.
@@ -1771,8 +1784,8 @@ class FastLaneDetector:
 
         # Early speed-only deceleration preview so vehicle slows cleanly before hairpin entry
         k_clr_spd = (
-            min(0.28, max(0.0, (14.5 - str_clr) / 4.2) * 0.28)
-            if str_clr < 14.5
+            min(0.28, max(0.0, (13.0 - str_clr) / 2.5) * 0.28)
+            if str_clr < 13.0
             else 0.0
         )
 
@@ -1807,6 +1820,7 @@ class FastLaneDetector:
             k_geom=k_geom,
             dth_signed=dth_signed,
             e_true=self._lat_err_ema,
+            compute_vis=compute_vis,
         )
 
     def process_frame(
@@ -1814,6 +1828,7 @@ class FastLaneDetector:
         bgr_frame: np.ndarray,
         target_lane_offset_m: float = 0.0,
         allow_left_of_yellow: bool = False,
+        compute_vis: bool = True,
     ) -> LaneDetectionResult:
         """Detect ego lane boundaries and compute metric control & corridor geometry."""
         t0 = time.perf_counter()
@@ -1843,6 +1858,7 @@ class FastLaneDetector:
             dark_frac = (
                 float(np.mean(iso_gray[valid_iso] < 105)) if np.any(valid_iso) else 0.0
             )
+            extra_kwargs = {"compute_vis": False} if not compute_vis else {}
             return self._detect_right_lane_2d(
                 iso_mask=iso_mask,
                 iso_gray=iso_gray,
@@ -1851,6 +1867,7 @@ class FastLaneDetector:
                 img_h=img_h,
                 img_w=img_w,
                 t0=t0,
+                **extra_kwargs,
             )
 
         bev_mask = cv2.warpPerspective(
@@ -2079,6 +2096,7 @@ class FastLaneDetector:
         self._lat_err_ema = 0.0
         self._hp_approach_frames = 0
         self._in_apex_latch = False
+        self._rwb_blend = 0.0
         self._rl_mask_ema = None
         self._med_w_ema = None
         self._hud_pts_ema = None

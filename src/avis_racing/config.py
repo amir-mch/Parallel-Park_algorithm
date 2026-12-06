@@ -142,10 +142,10 @@ class RacingConfig:
 
     @classmethod
     def for_webots_race(
-        cls, cruise_speed_kmh: float = 32.0, use_yolo: bool = False
+        cls, cruise_speed_kmh: float = 90.0, use_yolo: bool = False
     ) -> "RacingConfig":
         """Factory preset calibrated for webots-rc-car-ros2 worlds/race.wbt (CitroenCZero)."""
-        capped_speed = float(max(5.0, min(50.0, cruise_speed_kmh)))
+        capped_speed = float(max(5.0, min(90.0, cruise_speed_kmh)))
         return cls(
             control_hz=30.0,
             steer_unit="rad",
@@ -171,28 +171,28 @@ class RacingConfig:
             prefer_right_of_yellow=False,
             mask_ego_hood=False,
             cruise_speed_kmh=capped_speed,
-            min_curve_speed_kmh=11.5,
+            min_curve_speed_kmh=12.5,
             max_lateral_accel_mps2=3.20,
             lane_change_speed_kmh=min(28.0, capped_speed),
             follow_min_speed_kmh=10.0,
             use_yolo=use_yolo,
             wheelbase_m=2.55,
-            max_steer_rate_rad_s=2.60,
-            curve_steer_rate_rad_s=4.80,
+            max_steer_rate_rad_s=1.25,
+            curve_steer_rate_rad_s=5.50,
             lane_change_steer_rate_rad_s=2.80,
-            steer_ema_alpha=0.45,
-            curve_steer_ema_alpha=0.85,
-            latency_comp_sec=0.08,
+            steer_ema_alpha=0.20,
+            curve_steer_ema_alpha=0.78,
+            latency_comp_sec=0.09,
             lookahead_dist_m=4.5,
-            soft_zone_lat_err_m=0.20,
-            pp_gain=1.45,
-            pp_kp_cte=1.40,
-            pp_smith_gain=0.25,
-            pp_ld_base_m=3.8,
-            pp_ld_speed_gain=0.22,
-            pp_ld_curv_gain=3.5,
-            pp_ld_min_m=2.8,
-            pp_ld_max_m=7.5,
-            pp_k_alpha_straight=0.45,
-            pp_k_alpha_curve=0.85,
+            soft_zone_lat_err_m=0.30,
+            pp_gain=1.52,
+            pp_kp_cte=0.52,
+            pp_smith_gain=1.00,
+            pp_ld_base_m=5.0,
+            pp_ld_speed_gain=0.38,
+            pp_ld_curv_gain=6.0,
+            pp_ld_min_m=2.6,
+            pp_ld_max_m=9.0,
+            pp_k_alpha_straight=0.14,
+            pp_k_alpha_curve=0.72,
         )

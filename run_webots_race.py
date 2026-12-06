@@ -25,6 +25,7 @@ import subprocess
 import time
 from typing import Optional, Tuple
 import cv2
+import numpy as np
 
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.join(PROJECT_ROOT, "src")
@@ -35,8 +36,11 @@ from avis_racing import (
     BehaviorCommand,
     BehaviorPlanner,
     BehaviorState,
+    DinoV3LaneDetector,
     FastLaneDetector,
+    IMX219NoiseSimulator,
     ObstacleFusionEngine,
+    parse_imx219_modes,
     RaceStartGate,
     RacingConfig,
     RacingController,
@@ -78,12 +82,80 @@ def _terminate_pgroup(proc: Optional[subprocess.Popen], label: str) -> None:
     print(f"[INFO] Stopped {label}.")
 
 
-def _create_extern_world(src_world: str, dst_world: str) -> None:
+def _create_extern_world(
+    src_world: str,
+    dst_world: str,
+    luminosity: float = 1.0,
+    world_rgb: Optional[Tuple[int, int, int]] = None,
+) -> None:
     with open(src_world, "r", encoding="utf-8") as fh:
         content = fh.read()
     updated = content.replace('controller "my_driver"', 'controller "<extern>"')
+    if world_rgb is not None:
+        r_f, g_f, b_f = (c / 255.0 for c in world_rgb)
+        main_int = max(0.05, float(luminosity) * 2.5)
+        fill_int = max(0.02, float(luminosity) * 0.8)
+        updated = updated.replace(
+            "TexturedBackground {\n}",
+            "TexturedBackground {\n  luminosity 0.120\n}",
+        )
+        updated = updated.replace(
+            "TexturedBackgroundLight {\n}",
+            "TexturedBackgroundLight {\n  luminosity 0.000\n}\n"
+            "DirectionalLight {\n"
+            f"  ambientIntensity 1\n"
+            f"  color {r_f:.4f} {g_f:.4f} {b_f:.4f}\n"
+            f"  direction -0.3 -0.8 -0.5\n"
+            f"  intensity {main_int:.3f}\n"
+            "}\n"
+            "DirectionalLight {\n"
+            f"  ambientIntensity 0.5\n"
+            f"  color {r_f:.4f} {g_f:.4f} {b_f:.4f}\n"
+            f"  direction 0.4 -0.6 0.5\n"
+            f"  intensity {fill_int:.3f}\n"
+            "}",
+        )
+    elif abs(luminosity - 1.0) > 1e-3:
+        lum_val = max(0.02, float(luminosity))
+        for block in ("TexturedBackground", "TexturedBackgroundLight"):
+            updated = updated.replace(
+                f"{block} {{\n}}",
+                f"{block} {{\n  luminosity {lum_val:.3f}\n}}",
+            )
     with open(dst_world, "w", encoding="utf-8") as fh:
         fh.write(updated)
+
+
+def _parse_rgb_tint(spec: str) -> Optional[Tuple[int, int, int]]:
+    """Parse 'R,G,B' string with integer values in 0..255."""
+    s = spec.strip()
+    if not s:
+        return None
+    parts = [p.strip() for p in s.split(",")]
+    if len(parts) != 3:
+        raise ValueError(f"--rgb-tint must have 3 comma-separated ints 'R,G,B', got: {spec!r}")
+    vals = tuple(int(max(0, min(255, int(p)))) for p in parts)
+    return vals  # type: ignore[return-value]
+
+
+def _apply_rgb_transform(
+    bgr: np.ndarray,
+    rgb_tint: Optional[Tuple[int, int, int]],
+    rgb_jitter: float,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Scale BGR channels by user R,G,B levels (0..255) and optional per-frame jitter."""
+    if rgb_tint is None and rgb_jitter <= 0.0:
+        return bgr
+    gains = np.array([1.0, 1.0, 1.0], dtype=np.float32)
+    if rgb_tint is not None:
+        r, g, b = rgb_tint
+        gains *= np.array([b / 255.0, g / 255.0, r / 255.0], dtype=np.float32)
+    if rgb_jitter > 0.0:
+        lo = max(0.15, 1.0 - float(rgb_jitter))
+        hi = 1.0 + float(rgb_jitter)
+        gains *= rng.uniform(lo, hi, size=3).astype(np.float32)
+    return np.clip(bgr.astype(np.float32) * gains, 0.0, 255.0).astype(np.uint8)
 
 
 def _start_bag_recording(
@@ -199,7 +271,7 @@ def main() -> None:
         choices=["race", "city_mat"],
         help="Webots world to launch",
     )
-    parser.add_argument("--max-speed", type=float, default=32.0, help="Cruise speed in km/h (max 50)")
+    parser.add_argument("--max-speed", type=float, default=90.0, help="Cruise speed in km/h (max 90)")
     parser.add_argument(
         "--mode",
         type=str,
@@ -213,6 +285,11 @@ def main() -> None:
         "--no-sim-launch",
         action="store_true",
         help="Connect to an already-running Webots + my_driver instance",
+    )
+    parser.add_argument(
+        "--hud",
+        action="store_true",
+        help="Enable OpenCV HUD window (disabled by default for maximum speed)",
     )
     parser.add_argument("--no-hud", action="store_true", help="Disable OpenCV HUD window")
     parser.add_argument("--use-yolo", action="store_true", help="Enable YOLO camera fusion")
@@ -239,14 +316,32 @@ def main() -> None:
         "--detector",
         type=str,
         default="fast",
-        choices=["fast", "twinlitenet"],
-        help="Lane perception backend ('fast' classical CV or 'twinlitenet' neural)",
+        choices=["fast", "twinlitenet", "dinov3"],
+        help="Lane perception backend ('fast' classical CV, 'twinlitenet' neural, or 'dinov3' DINOv3-S)",
     )
     parser.add_argument(
         "--weights",
         type=str,
         default=os.path.join(PROJECT_ROOT, "weights", "twinlitenetplus_medium_webots.pth"),
         help="Path to fine-tuned TwinLiteNet+ weights when --detector twinlitenet",
+    )
+    parser.add_argument(
+        "--dinov3-model",
+        type=str,
+        default="facebook/dinov3-vits16-pretrain-lvd1689m",
+        help="Hugging Face model ID for DINOv3-S when --detector dinov3",
+    )
+    parser.add_argument(
+        "--dinov3-weights",
+        type=str,
+        default="",
+        help="Optional local .pth checkpoint for DINOv3-S backbone (via torch.hub)",
+    )
+    parser.add_argument(
+        "--dinov3-head",
+        type=str,
+        default=os.path.join(PROJECT_ROOT, "weights", "dinov3s_webots_head.pth"),
+        help="Optional trained perception head weights for DINOv3-S",
     )
     parser.add_argument(
         "--record",
@@ -276,6 +371,18 @@ def main() -> None:
         help="Automatically launch rqt_image_view alongside simulation",
     )
     parser.add_argument(
+        "--imx219-noise",
+        type=str,
+        default="",
+        help="Simulate Sony IMX219 camera artifacts: 'all' or comma-separated from iso,motion_blur,defocus,pink_vig,banding,barrel,glare,ae_pump",
+    )
+    parser.add_argument(
+        "--imx219-severity",
+        type=float,
+        default=0.7,
+        help="Severity of simulated IMX219 artifacts (0.0..1.0, default: 0.7)",
+    )
+    parser.add_argument(
         "--no-start-gate",
         action="store_true",
         help="Disable start Stop-Sign detection gate and post-removal countdown",
@@ -285,6 +392,30 @@ def main() -> None:
         type=float,
         default=3.0,
         help="Wait duration in seconds after start Stop Sign is removed (default: 3.0)",
+    )
+    parser.add_argument(
+        "--luminosity",
+        type=float,
+        default=1.0,
+        help="Webots environment lighting luminosity multiplier (e.g. 0.15=dark, 1.0=normal, 4.0=very bright)",
+    )
+    parser.add_argument(
+        "--world-rgb",
+        type=str,
+        default="",
+        help="Webots 3D simulator environment light color as R,G,B (0..255 each, e.g. 255,80,40)",
+    )
+    parser.add_argument(
+        "--rgb-tint",
+        type=str,
+        default="",
+        help="Apply custom R,G,B channel levels (0..255 each, e.g. 255,120,40) to camera frames",
+    )
+    parser.add_argument(
+        "--rgb-jitter",
+        type=float,
+        default=0.0,
+        help="Random per-frame RGB channel instability amplitude (e.g. 0.35 for +-35%% flicker)",
     )
     args = parser.parse_args()
 
@@ -297,6 +428,17 @@ def main() -> None:
             raise RuntimeError("TwinLiteNetLaneDetector requires PyTorch to be installed.")
         lane_detector = TwinLiteNetLaneDetector(cfg, weights_path=args.weights)
         print(f"[INFO] Using TwinLiteNet+ Medium neural detector ({args.weights})")
+    elif args.detector == "dinov3":
+        if DinoV3LaneDetector is None:
+            raise RuntimeError("DinoV3LaneDetector requires PyTorch to be installed.")
+        lane_detector = DinoV3LaneDetector(
+            cfg,
+            model_id=args.dinov3_model,
+            backbone_weights_path=args.dinov3_weights or None,
+            head_weights_path=args.dinov3_head or None,
+        )
+        head_info = args.dinov3_head if lane_detector.has_trained_head else "zero-shot hybrid"
+        print(f"[INFO] Using DINOv3-S unified perception detector ({head_info})")
     else:
         lane_detector = FastLaneDetector(cfg)
     fusion_engine = ObstacleFusionEngine(cfg)
@@ -313,9 +455,9 @@ def main() -> None:
     prev_gate_state: Optional[StartGateState] = (
         start_gate.state if start_gate is not None else None
     )
-    show_hud = not args.no_hud
-    # Always render HUD so that /avis/hud is published over ROS 2 for rqt_image_view / ros2 bag
-    hud: Optional[RacingHUD] = RacingHUD(cfg)
+    show_hud = bool(args.hud) and not bool(args.no_hud)
+    # Instantiate RacingHUD lazily only when HUD window, frame saving, or /avis/hud subscriber needs it
+    hud: Optional[RacingHUD] = RacingHUD(cfg) if (show_hud or bool(args.save_frames_dir)) else None
     hud_window_name = "Webots Race Autonomous HUD"
 
     if args.save_frames_dir:
@@ -327,6 +469,11 @@ def main() -> None:
     bag_proc: Optional[subprocess.Popen] = None
     bag_path: str = ""
     rqt_proc: Optional[subprocess.Popen] = None
+    step = 0
+    start_loop_t = time.monotonic()
+    proc_ms_list = []
+    speed_list = []
+    lost_count = 0
 
     try:
         if not args.no_sim_launch:
@@ -344,7 +491,10 @@ def main() -> None:
             if not webots_home:
                 raise RuntimeError("Could not locate WEBOTS_HOME installation directory.")
 
-            _create_extern_world(src_world, ext_world)
+            world_rgb = _parse_rgb_tint(args.world_rgb)
+            _create_extern_world(
+                src_world, ext_world, luminosity=args.luminosity, world_rgb=world_rgb
+            )
             wb_cmd = ["webots", f"--port={args.port}"]
             if args.batch:
                 wb_cmd.append("--batch")
@@ -422,6 +572,20 @@ def main() -> None:
         proc_ms_list = []
         speed_list = []
         lost_count = 0
+        rgb_tint = _parse_rgb_tint(args.rgb_tint)
+        rgb_jitter = max(0.0, float(args.rgb_jitter))
+        rgb_rng = np.random.default_rng(123)
+        imx219_modes = parse_imx219_modes(args.imx219_noise)
+        imx219_sim = (
+            IMX219NoiseSimulator(imx219_modes, severity=args.imx219_severity)
+            if imx219_modes
+            else None
+        )
+        if imx219_sim is not None:
+            print(
+                f"[INFO] IMX219 noise simulator active: modes={','.join(imx219_modes)} "
+                f"severity={imx219_sim.severity:.2f}"
+            )
 
         while True:
             if args.duration > 0.0 and (time.monotonic() - start_loop_t) >= args.duration:
@@ -441,11 +605,24 @@ def main() -> None:
                         show_hud = False
                 continue
 
+            if rgb_tint is not None or rgb_jitter > 0.0:
+                frame.image_bgr = _apply_rgb_transform(
+                    frame.image_bgr, rgb_tint, rgb_jitter, rgb_rng
+                )
+            if imx219_sim is not None:
+                frame.image_bgr = imx219_sim.apply(frame.image_bgr, frame_idx=step)
+
             now = time.monotonic()
             dt = max(0.01, min(0.1, now - last_step_t))
             last_step_t = now
 
-            if TwinLiteNetLaneDetector is not None and isinstance(lane_detector, TwinLiteNetLaneDetector):
+            need_hud = show_hud or bool(args.save_frames_dir) or adapter.has_hud_subscribers()
+            need_vis = need_hud or adapter.has_vis_subscribers()
+
+            if (
+                (TwinLiteNetLaneDetector is not None and isinstance(lane_detector, TwinLiteNetLaneDetector))
+                or (DinoV3LaneDetector is not None and isinstance(lane_detector, DinoV3LaneDetector))
+            ):
                 lane_res = lane_detector.process_frame(
                     frame.image_bgr,
                     allow_left_of_yellow=(planner.state == BehaviorState.LANE_CHANGE_LEFT),
@@ -455,6 +632,7 @@ def main() -> None:
                 lane_res = lane_detector.process_frame(
                     frame.image_bgr,
                     allow_left_of_yellow=(planner.state == BehaviorState.LANE_CHANGE_LEFT),
+                    compute_vis=need_vis,
                 )
             fusion_res = fusion_engine.update(
                 lidar_data=frame.lidar,
@@ -502,10 +680,9 @@ def main() -> None:
             servo, rpm = adapter.apply_control(ctrl_out, behavior_state=beh_cmd.state)
 
             vis = None
-            need_hud = hud is not None and (
-                show_hud or bool(args.save_frames_dir) or adapter.has_hud_subscribers()
-            )
             if need_hud:
+                if hud is None:
+                    hud = RacingHUD(cfg)
                 vis = hud.render(
                     frame.image_bgr,
                     lane_res,
@@ -586,8 +763,6 @@ def main() -> None:
             except Exception:
                 pass
         if step > 0 and proc_ms_list:
-            import numpy as np
-
             elapsed_s = max(1e-3, time.monotonic() - start_loop_t)
             mean_ms = float(np.mean(proc_ms_list))
             p90_ms = float(np.percentile(proc_ms_list, 90))

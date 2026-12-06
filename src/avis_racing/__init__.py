@@ -1,6 +1,7 @@
 """AVIS Engine Autonomous Racing Package."""
 
 from .config import RacingConfig
+from .imx219_noise import ALL_IMX219_MODES, IMX219NoiseSimulator, parse_imx219_modes
 from .lane_detector import FastLaneDetector, LaneDetectionResult
 from .obstacle_fusion import ObstacleFusionEngine, FusionResult, ConfirmedObstacle
 from .behavior_planner import BehaviorPlanner, BehaviorState, BehaviorCommand
@@ -27,10 +28,19 @@ try:
 except ImportError:
     TwinLiteNetLaneDetector = None  # type: ignore[assignment]
 
+try:
+    from .dinov3_detector import DinoV3LaneDetector
+except ImportError:
+    DinoV3LaneDetector = None  # type: ignore[assignment]
+
 __all__ = [
     "RacingConfig",
+    "ALL_IMX219_MODES",
+    "IMX219NoiseSimulator",
+    "parse_imx219_modes",
     "FastLaneDetector",
     "TwinLiteNetLaneDetector",
+    "DinoV3LaneDetector",
     "LaneDetectionResult",
     "ObstacleFusionEngine",
     "FusionResult",

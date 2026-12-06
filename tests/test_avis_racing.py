@@ -17,12 +17,16 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from avis_racing import (
+    ALL_IMX219_MODES,
     AvisEngineAdapter,
     BehaviorCommand,
     BehaviorPlanner,
     BehaviorState,
     ControlOutput,
+    DinoV3LaneDetector,
     FastLaneDetector,
+    IMX219NoiseSimulator,
+    parse_imx219_modes,
     MockAvisCar,
     ObstacleFusionEngine,
     RaceStartGate,
@@ -806,8 +810,9 @@ class TestAvisRacingPipeline(unittest.TestCase):
         )
 
         # RPM mapping and image decoding
-        self.assertEqual(WebotsRos2Adapter.speed_kmh_to_rpm(50.0), 500)
-        self.assertEqual(WebotsRos2Adapter.speed_kmh_to_rpm(25.0), 250)
+        max_kmh = WebotsRos2Adapter.MAX_KMH
+        self.assertEqual(WebotsRos2Adapter.speed_kmh_to_rpm(max_kmh), 500)
+        self.assertEqual(WebotsRos2Adapter.speed_kmh_to_rpm(0.5 * max_kmh), 250)
         self.assertEqual(WebotsRos2Adapter.speed_kmh_to_rpm(0.0), 0)
 
         sample_bgr = np.array([[[10, 20, 30], [40, 50, 60]]], dtype=np.uint8)
@@ -1075,7 +1080,7 @@ class TestAvisRacingPipeline(unittest.TestCase):
         )
         for _ in range(15):
             out_hp = ctrl.compute(hp_preview_lane, beh, 22.0, dt=0.05)
-        self.assertLess(out_hp.target_speed_kmh, 13.0)
+        self.assertLess(out_hp.target_speed_kmh, cfg.min_curve_speed_kmh + 1.5)
 
         # 5. Center dashes near FOV side/bottom edges must not collapse right-lane mask into 1-lane wall scaling
         detector.reset()
@@ -1524,6 +1529,132 @@ class TestAvisRacingPipeline(unittest.TestCase):
             centers.append(float(np.median(xs_m)))
         # Step across 1.40 -> 1.36 must be continuous (<< old ~1.85m = ~50 px jump)
         self.assertLess(abs(centers[2] - centers[1]), 14.0)
+
+    def test_dinov3_detector_zeroshot_and_anomaly_map(self):
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+
+        if DinoV3LaneDetector is None:
+            self.skipTest("DinoV3LaneDetector requires PyTorch")
+
+        class _MockDinoV3Backbone(nn.Module):
+            def __init__(self, embed_dim: int = 64, patch_size: int = 16):
+                super().__init__()
+                self.embed_dim = embed_dim
+                self.patch_size = patch_size
+                self.proj = nn.Conv2d(3, embed_dim, kernel_size=patch_size, stride=patch_size)
+                # Bias toward positive channel baseline so dark asphalt stays consistent
+                nn.init.normal_(self.proj.weight, mean=0.0, std=0.25)
+                nn.init.constant_(self.proj.bias, 0.5)
+
+            def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
+                feat = F.gelu(self.proj(pixel_values))
+                b, c, hp, wp = feat.shape
+                patches = feat.flatten(2).transpose(1, 2)  # (B, hp*wp, C)
+                prefix = torch.zeros((b, 5, c), dtype=patches.dtype, device=patches.device)
+                return torch.cat([prefix, patches], dim=1)
+
+        cfg = RacingConfig(use_yolo=False)
+        car = MockAvisCar(cfg, inject_road_shadows=False)
+        frame = car.read_sensors()
+        clean_bgr = frame.image_bgr.copy()
+
+        detector = DinoV3LaneDetector(
+            cfg,
+            backbone=_MockDinoV3Backbone(embed_dim=64, patch_size=16),
+            embed_dim=64,
+            patch_size=16,
+            use_fp16=False,
+        )
+        res = detector.process_frame(clean_bgr)
+        self.assertGreater(res.confidence, 0.0)
+        self.assertNotEqual(res.mode, "LOST")
+        self.assertIsNotNone(detector.last_anomaly_mask)
+        self.assertEqual(detector.last_anomaly_mask.shape, clean_bgr.shape[:2])
+
+        # Inject a distinct foreign obstacle (bright orange box) on the ego road ahead
+        obs_bgr = clean_bgr.copy()
+        h, w = obs_bgr.shape[:2]
+        y1, y2 = int(0.55 * h), int(0.70 * h)
+        x1, x2 = int(0.42 * w), int(0.58 * w)
+        obs_bgr[y1:y2, x1:x2] = (0, 120, 255)
+
+        detector.process_frame(obs_bgr)
+        anom = detector.last_anomaly_mask
+        obs_score = float(np.mean(anom[y1:y2, x1:x2]))
+        clear_score = float(np.mean(anom[int(0.82 * h) : int(0.95 * h), int(0.40 * w) : int(0.60 * w)]))
+        self.assertGreater(obs_score, clear_score + 10.0)
+
+    def test_dinov3_detector_with_trained_head_checkpoint(self):
+        import tempfile
+        import torch
+        import torch.nn as nn
+        from avis_racing.dinov3_detector import _DinoV3PerceptionHead
+
+        if DinoV3LaneDetector is None:
+            self.skipTest("DinoV3LaneDetector requires PyTorch")
+
+        class _MockPatchBackbone(nn.Module):
+            def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
+                b, _, h, w = pixel_values.shape
+                hp, wp = h // 16, w // 16
+                return torch.ones((b, 5 + hp * wp, 64), dtype=pixel_values.dtype, device=pixel_values.device)
+
+        cfg = RacingConfig(use_yolo=False)
+        car = MockAvisCar(cfg)
+        bgr = car.read_sensors().image_bgr
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt_path = os.path.join(tmpdir, "dinov3_head.pth")
+            head = _DinoV3PerceptionHead(embed_dim=64)
+            torch.save(
+                {"embed_dim": 64, "patch_size": 16, "state_dict": head.state_dict()},
+                ckpt_path,
+            )
+
+            detector = DinoV3LaneDetector(
+                cfg,
+                head_weights_path=ckpt_path,
+                backbone=_MockPatchBackbone(),
+                embed_dim=64,
+                patch_size=16,
+                use_fp16=False,
+            )
+            self.assertTrue(detector.has_trained_head)
+            res = detector.process_frame(bgr)
+            self.assertIn(detector.last_submode, {"DINOV3_HEAD_2D", "DINOV3_TANGENT", "LOST"})
+            self.assertIsNotNone(detector.last_da_mask)
+            self.assertIsNotNone(detector.last_ll_mask)
+            self.assertIsNotNone(detector.last_anomaly_mask)
+            self.assertEqual(detector.last_da_mask.shape, bgr.shape[:2])
+            self.assertEqual(detector.last_ll_mask.shape, bgr.shape[:2])
+            self.assertEqual(detector.last_anomaly_mask.shape, bgr.shape[:2])
+            self.assertTrue(math.isfinite(res.lat_err_m))
+
+    def test_imx219_noise_simulator_modes_and_speed(self):
+        self.assertEqual(parse_imx219_modes(""), ())
+        self.assertEqual(parse_imx219_modes("none"), ())
+        self.assertEqual(parse_imx219_modes("all"), ALL_IMX219_MODES)
+        with self.assertRaises(ValueError):
+            parse_imx219_modes("pink_vig,invalid_mode")
+
+        rng = np.random.default_rng(0)
+        sample = rng.integers(30, 220, size=(540, 640, 3), dtype=np.uint8)
+        for mode in ALL_IMX219_MODES:
+            sim = IMX219NoiseSimulator((mode,), severity=0.7, seed=42)
+            out = sim.apply(sample, frame_idx=5)
+            self.assertEqual(out.shape, sample.shape)
+            self.assertEqual(out.dtype, np.uint8)
+            self.assertGreater(int(np.sum(out != sample)), 100)
+
+        sim_all = IMX219NoiseSimulator(ALL_IMX219_MODES, severity=0.7, seed=42)
+        _ = sim_all.apply(sample, frame_idx=0)  # warm up LUT cache
+        t0 = time.perf_counter()
+        out_all = sim_all.apply(sample, frame_idx=12)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(out_all.shape, sample.shape)
+        self.assertLess(elapsed_ms, 25.0)
 
 
 if __name__ == "__main__":

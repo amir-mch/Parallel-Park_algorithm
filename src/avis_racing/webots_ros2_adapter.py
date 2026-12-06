@@ -23,7 +23,7 @@ class WebotsRos2Adapter:
 
     MAX_STEERING_ANGLE_RAD: float = 0.55
     MAX_SERVO_STEPS: int = 6
-    MAX_KMH: float = 50.0
+    MAX_KMH: float = 90.0
     MAX_RPM: float = 500.0
 
     def __init__(self, config: Optional[RacingConfig] = None):
@@ -34,6 +34,7 @@ class WebotsRos2Adapter:
         self._msg_types: dict = {}
 
         self._pub_servo: Any = None
+        self._pub_steering_rad: Any = None
         self._pub_motor_cmd: Any = None
         self._pub_motor_speed: Any = None
         self._pub_leds: Any = None
@@ -223,6 +224,7 @@ class WebotsRos2Adapter:
         )
 
         self._pub_servo = self._node.create_publisher(Int8, "/servo", qos_be)
+        self._pub_steering_rad = self._node.create_publisher(Float32, "/steering_rad", qos_be)
         self._pub_motor_cmd = self._node.create_publisher(String, "/motor_cmd", qos_be)
         self._pub_motor_speed = self._node.create_publisher(Int16, "/motor_speed", qos_be)
         self._pub_leds = self._node.create_publisher(Int8, "/LEDs", qos_be)
@@ -331,6 +333,12 @@ class WebotsRos2Adapter:
             self._publish_int8(self._pub_servo, servo)
             self._last_servo = servo
             self._last_servo_pub_t = now
+        if self._pub_steering_rad is not None:
+            steer_msg = self._msg_types["Float32"]()
+            steer_msg.data = float(
+                np.clip(-cmd.steering_rad, -self.MAX_STEERING_ANGLE_RAD, self.MAX_STEERING_ANGLE_RAD)
+            )
+            self._pub_steering_rad.publish(steer_msg)
 
         emergency_stop = cmd.brake >= 0.9 or cmd.target_speed_kmh <= 0.1
         if emergency_stop:
@@ -411,6 +419,13 @@ class WebotsRos2Adapter:
 
     def has_hud_subscribers(self) -> bool:
         return self._pub_has_subscribers(self._pub_img_hud)
+
+    def has_vis_subscribers(self) -> bool:
+        return (
+            self._pub_has_subscribers(self._pub_img_hud)
+            or self._pub_has_subscribers(self._pub_img_bev)
+            or self._pub_has_subscribers(self._pub_img_corridor)
+        )
 
     def has_yellow_mask_subscribers(self) -> bool:
         return self._pub_has_subscribers(self._pub_img_yellow)
