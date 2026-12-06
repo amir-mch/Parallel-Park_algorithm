@@ -526,7 +526,16 @@ class DinoV3LaneDetector(FastLaneDetector):
         iso_gray, dark_frac = self._compute_iso_road_gray(bgr_frame, M_iso, iso_w, iso_h)
         da_iso = cv2.warpPerspective(da_mask, M_iso, (iso_w, iso_h), flags=cv2.INTER_NEAREST)
         valid_iso = iso_gray > 5
-        da_road_frac = float(np.mean(da_iso[valid_iso] > 127)) if np.any(valid_iso) else 0.0
+        has_valid_iso = bool(np.any(valid_iso))
+        da_road_frac = float(np.mean(da_iso[valid_iso] > 127)) if has_valid_iso else 0.0
+        has_dino_road = (da_road_frac >= 0.03) or (int(np.count_nonzero(ll_iso)) >= 80)
+        if has_valid_iso and has_dino_road:
+            med_iso = float(np.median(iso_gray[valid_iso]))
+            if med_iso > 90.0:
+                iso_gray = np.clip(
+                    iso_gray.astype(np.float32) * (65.0 / med_iso), 0.0, 255.0
+                ).astype(np.uint8)
+                dark_frac = float(np.mean(iso_gray[valid_iso] < 105))
         road_frac = max(dark_frac, da_road_frac)
         iso_gray_sem = np.where(
             da_iso > 127, np.minimum(iso_gray, 80), iso_gray
