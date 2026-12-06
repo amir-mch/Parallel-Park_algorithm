@@ -1615,21 +1615,21 @@ class FastLaneDetector:
             >= 6
         )
         right_wall_blocking = right_curb_stub or bool(
-            has_R and np.any(wall_R & (x_m <= 6.0) & (y_m >= -2.5))
+            has_R and np.any(wall_R & (x_m <= 6.2) & (y_m >= -2.5))
         )
         if self._in_apex_latch:
             in_tight_right_apex = (
                 (not right_wall_blocking)
                 and has_L
-                and (not has_R)
-                and (str_clr <= 12.4 and len(Q_vis_pts) < 22)
+                and (not has_R or n_R < 10)
+                and (str_clr <= 12.6)
             )
         else:
             in_tight_right_apex = (
                 (not right_wall_blocking)
                 and has_L
                 and (not has_R)
-                and (str_clr <= 8.4 and len(Q_vis_pts) < 22)
+                and (str_clr <= 9.8 and len(Q_vis_pts) < 26)
             )
         self._in_apex_latch = in_tight_right_apex
         # Curvature-proportional Ackermann off-tracking compensation on right turns:
@@ -1641,7 +1641,7 @@ class FastLaneDetector:
             -self._corridor_k_ema,
             k_geom if dth_signed < -0.15 else 0.0,
         )
-        offtrack_comp = min(0.10, 0.5 * k_right)
+        offtrack_comp = min(0.45, 2.5 * max(0.0, k_right - 0.04))
         effective_s = base_s + offtrack_comp
         Q_pts = _trace_centerline(effective_s) if offtrack_comp > 0.05 else Q_vis_pts
         if len(Q_pts) < 3:
@@ -1736,8 +1736,8 @@ class FastLaneDetector:
         # Smoothly release inner-curb turn-in guard over ~3 frames so hairpin turn-in never snaps
         rwb_tgt = 1.0 if right_wall_blocking else 0.0
         self._rwb_blend = 0.65 * rwb_tgt + 0.35 * self._rwb_blend
-        if self._rwb_blend > 0.05 and k_geom > 0.10 and k_pp < -0.020:
-            k_pp = self._rwb_blend * (-0.020) + (1.0 - self._rwb_blend) * k_pp
+        if self._rwb_blend > 0.05 and k_geom > 0.10 and k_pp < -0.015:
+            k_pp = self._rwb_blend * (-0.015) + (1.0 - self._rwb_blend) * k_pp
 
         # Proactive curve-entry Pure Pursuit: only look past ld_tgt once inner right curb clears
         # so the vehicle never cuts across the inner white border before reaching the tangent point.
@@ -1770,7 +1770,7 @@ class FastLaneDetector:
                 (str_clr * str_clr - 2.25 * W_lane * W_lane) / max(1.0, 3.0 * W_lane),
             )
             k_wall = min(0.28, 1.0 / r_chord)
-            if str_clr <= 11.4:
+            if str_clr <= 11.8:
                 k_wall = max(k_wall, 0.21)
             k_pp = min(k_pp, -k_wall)
 
@@ -1784,8 +1784,8 @@ class FastLaneDetector:
 
         # Early speed-only deceleration preview so vehicle slows cleanly before hairpin entry
         k_clr_spd = (
-            min(0.28, max(0.0, (13.0 - str_clr) / 2.5) * 0.28)
-            if str_clr < 13.0
+            min(0.28, max(0.0, (14.5 - str_clr) / 3.0) * 0.28)
+            if str_clr < 14.5
             else 0.0
         )
 

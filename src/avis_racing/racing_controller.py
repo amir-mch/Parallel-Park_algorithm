@@ -144,8 +144,14 @@ class RacingController:
                         (abs(e_near) - self.cfg.soft_zone_lat_err_m) / 0.40,
                     ),
                 )
+                k_turn_sig = max(abs(self._k_pp_slow), 0.75 * abs(lane.curvature))
                 curv_blend = min(
-                    1.0, max(0.0, (abs(self._k_pp_slow) - 0.030) / 0.040)
+                    1.0,
+                    max(
+                        0.0,
+                        (k_turn_sig - 0.030) / 0.040,
+                        (abs(e_near) - 0.65) / 0.45,
+                    ),
                 )
                 ctrl_blend = curv_blend if lane.mode == "RIGHT_LANE" else blend
                 k_alpha = (
@@ -247,7 +253,10 @@ class RacingController:
         k_eff = max(self._k_spd_filt, abs(self._k_pp_filt), 0.90 * k_steer)
         if k_eff > 0.012:
             a_lat = self.cfg.max_lateral_accel_mps2
-            if k_eff > 0.155 and a_lat > 3.10:
+            if lane.mode == "RIGHT_LANE" and k_eff > 0.10:
+                hp_blend = min(1.0, (k_eff - 0.10) / 0.12)
+                a_lat = a_lat + (1.55 - a_lat) * hp_blend
+            elif k_eff > 0.155 and a_lat > 3.10:
                 hp_blend = min(1.0, (k_eff - 0.155) / 0.075)
                 a_lat = a_lat + (3.10 - a_lat) * hp_blend
             v_corner_mps = math.sqrt(a_lat / k_eff)
@@ -265,7 +274,7 @@ class RacingController:
 
         # Smooth ramp on target speed to prevent abrupt gas/brake jolts
         if raw_target < self._target_speed_ema:
-            self._target_speed_ema = 0.55 * raw_target + 0.45 * self._target_speed_ema
+            self._target_speed_ema = 0.72 * raw_target + 0.28 * self._target_speed_ema
         else:
             self._target_speed_ema = 0.35 * raw_target + 0.65 * self._target_speed_ema
         target_speed = min(behavior.speed_limit_kmh, self._target_speed_ema)

@@ -171,7 +171,7 @@ class RacingConfig:
             prefer_right_of_yellow=False,
             mask_ego_hood=False,
             cruise_speed_kmh=capped_speed,
-            min_curve_speed_kmh=12.5,
+            min_curve_speed_kmh=8.5,
             max_lateral_accel_mps2=3.20,
             lane_change_speed_kmh=min(28.0, capped_speed),
             follow_min_speed_kmh=10.0,
