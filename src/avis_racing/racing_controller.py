@@ -144,12 +144,11 @@ class RacingController:
                         (abs(e_near) - self.cfg.soft_zone_lat_err_m) / 0.40,
                     ),
                 )
-                k_turn_sig = max(abs(self._k_pp_slow), 0.75 * abs(lane.curvature))
                 curv_blend = min(
                     1.0,
                     max(
                         0.0,
-                        (k_turn_sig - 0.030) / 0.040,
+                        (abs(self._k_pp_slow) - 0.030) / 0.040,
                         (abs(e_near) - 0.65) / 0.45,
                     ),
                 )

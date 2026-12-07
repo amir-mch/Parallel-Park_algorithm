@@ -1641,7 +1641,7 @@ class FastLaneDetector:
             -self._corridor_k_ema,
             k_geom if dth_signed < -0.15 else 0.0,
         )
-        offtrack_comp = min(0.45, 2.5 * max(0.0, k_right - 0.04))
+        offtrack_comp = min(0.35, 2.0 * max(0.0, k_right - 0.05))
         effective_s = base_s + offtrack_comp
         Q_pts = _trace_centerline(effective_s) if offtrack_comp > 0.05 else Q_vis_pts
         if len(Q_pts) < 3:
@@ -1694,6 +1694,14 @@ class FastLaneDetector:
                 k_geom = abs(dth_signed) / max(2.0, arc_len * 0.80)
 
         # True vehicle-frame lateral deviation (+left / -right error relative to desired lane center)
+        th_near = 0.0
+        if len(Q) >= 3:
+            kn_t = min(3, len(Q) - 1)
+            th_near = math.atan2(
+                float(Q[kn_t, 1] - Q[0, 1]),
+                max(0.25, float(Q[kn_t, 0] - Q[0, 0])),
+            )
+            th_near = float(np.clip(th_near, -0.70, 0.70))
         bot_ego_mask = corr_bool[iso_h - 8 :, max(0, cx_i - 4) : min(iso_w, cx_i + 5)]
         if np.any(bot_ego_mask):
             s_ego = float(
@@ -1702,14 +1710,6 @@ class FastLaneDetector:
                 )
             )
             y_bot = effective_s - s_ego
-            th_near = 0.0
-            if len(Q) >= 3:
-                kn_t = min(3, len(Q) - 1)
-                th_near = math.atan2(
-                    float(Q[kn_t, 1] - Q[0, 1]),
-                    max(0.25, float(Q[kn_t, 0] - Q[0, 0])),
-                )
-                th_near = float(np.clip(th_near, -0.70, 0.70))
             # Use direct near-BEV lateral deviation y_bot (never backward-project tangent on curves,
             # which invents fake positive CTE on right turns and pushes the car over the dashed centerline).
             e_true_raw = float(np.clip(y_bot, -3.5, 3.5))
@@ -1736,7 +1736,12 @@ class FastLaneDetector:
         # Smoothly release inner-curb turn-in guard over ~3 frames so hairpin turn-in never snaps
         rwb_tgt = 1.0 if right_wall_blocking else 0.0
         self._rwb_blend = 0.65 * rwb_tgt + 0.35 * self._rwb_blend
-        if self._rwb_blend > 0.05 and k_geom > 0.10 and k_pp < -0.015:
+        near_straight = th_near > -0.10
+        if (
+            self._rwb_blend > 0.05
+            and (k_geom > 0.10 or (k_geom > 0.045 and near_straight))
+            and k_pp < -0.015
+        ):
             k_pp = self._rwb_blend * (-0.015) + (1.0 - self._rwb_blend) * k_pp
 
         # Proactive curve-entry Pure Pursuit: only look past ld_tgt once inner right curb clears
